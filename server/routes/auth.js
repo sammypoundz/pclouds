@@ -160,4 +160,4 @@ router.put("/password", auth, async (req, res) => {
   res.json({ ok: true });
 });
 
-export { router as authRouter };
+export { auth as authenticateUser, router as authRouter };

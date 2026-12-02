@@ -31,6 +31,45 @@ const client = uri && !isPlaceholder
 
 let db = null;
 
+export const SERVICE_VALIDATOR = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["userId", "type", "name", "status", "createdAt", "updatedAt"],
+    properties: {
+      _id: { bsonType: "objectId" },
+      userId: { bsonType: "objectId" },
+      type: { enum: ["domain", "hosting", "ssl"] },
+      name: { bsonType: "string", minLength: 1 },
+      status: { enum: ["active", "pending", "suspended", "expired"] },
+      price: {
+        bsonType: "object",
+        required: ["amount", "currency"],
+        properties: {
+          amount: { bsonType: ["int", "long", "double", "decimal"], minimum: 0 },
+          currency: { enum: ["USD", "NGN"] },
+          billingCycle: { enum: ["monthly", "annual", "one-time"] },
+          equivalentAmount: {
+            bsonType: ["int", "long", "double", "decimal"],
+            minimum: 0,
+          },
+          equivalentCurrency: { enum: ["USD", "NGN"] },
+          exchangeRate: {
+            bsonType: ["int", "long", "double", "decimal"],
+            minimum: 0,
+          },
+          exchangeRateSource: { bsonType: "string" },
+          exchangeRateAsOf: { bsonType: "date" },
+        },
+        additionalProperties: false,
+      },
+      details: { bsonType: "object" },
+      createdAt: { bsonType: "date" },
+      updatedAt: { bsonType: "date" },
+    },
+    additionalProperties: false,
+  },
+};
+
 export async function connectDb() {
   if (!client) return null;
   await client.connect();
@@ -56,4 +95,17 @@ async function ensureIndexes() {
       { email: 1 },
       { unique: true, collation: { locale: "en", strength: 2 } },
     );
+
+  const serviceCollection = await db
+    .listCollections({ name: "services" }, { nameOnly: true })
+    .toArray();
+  if (serviceCollection.length === 0) {
+    await db.createCollection("services", {
+      validator: SERVICE_VALIDATOR,
+      validationLevel: "strict",
+      validationAction: "error",
+    });
+  }
+
+  await db.collection("services").createIndex({ userId: 1, type: 1 });
 }

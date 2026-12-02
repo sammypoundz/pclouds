@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import { authRouter } from "./routes/auth.js";
 import { apiRouter } from "./routes/api.js";
 import maintenanceRouter from "./routes/maintenance.js";
+import { servicesRouter } from "./routes/services.js";
 import { connectDb } from "./db.js";
 
 dotenv.config();
@@ -31,6 +32,7 @@ app.use(express.json());
 app.use("/api/auth", authRouter);
 app.use("/api", apiRouter);
 app.use("/api", maintenanceRouter);
+app.use("/api", servicesRouter);
 
 // ------------------------------------------------------------------
 // Error handler

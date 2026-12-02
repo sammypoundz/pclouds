@@ -5,6 +5,7 @@
 import { Router } from "express";
 import nodemailer from "nodemailer";
 import { getDb } from "../db.js";
+import { requireAdminApiKey } from "../middleware/adminAuth.js";
 
 const router = Router();
 
@@ -33,18 +34,6 @@ function getTransporter() {
     greetingTimeout: 15000,
   });
   return transporter;
-}
-
-// ------------------------------------------------------------------
-// Simple admin guard — requests must send: Authorization: Bearer <ADMIN_API_KEY>
-// ------------------------------------------------------------------
-function requireApiKey(req, res, next) {
-  const key = process.env.ADMIN_API_KEY;
-  const provided = (req.get("authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!key || provided !== key) {
-    return res.status(401).json({ error: "Unauthorized — invalid API key" });
-  }
-  next();
 }
 
 // ------------------------------------------------------------------
@@ -98,7 +87,7 @@ function htmlToText(html) {
 // Body: { startsAt, endsAt?, message?, testEmail? }
 // Sends to every active user in MongoDB, or to testEmail only if given.
 // ------------------------------------------------------------------
-router.post("/maintenance/notify", requireApiKey, async (req, res) => {
+router.post("/maintenance/notify", requireAdminApiKey, async (req, res) => {
   const { startsAt, endsAt, message, testEmail } = req.body || {};
 
   if (!startsAt) {

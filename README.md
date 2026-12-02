@@ -22,3 +22,15 @@ The API listens on `PORT` (default `3001`). `GET /api/health` pings MongoDB and 
 - Add any required SMTP environment variables in Render; never commit `.env`.
 
 The frontend must set `VITE_API_URL` to this service URL ending in `/api`.
+
+## Customer services
+
+The backend creates a MongoDB `services` collection with schema validation for
+domain, hosting, and SSL records. Each record belongs to a `userId` and may
+include a `price`, `details`, and service `status`.
+
+- `GET /api/services` returns only the authenticated user's services. An
+  optional `?type=domain|hosting|ssl` filter is supported.
+- `POST /api/services` creates a record and requires
+  `Authorization: Bearer <ADMIN_API_KEY>`. Its JSON body requires `userId`,
+  `type`, `name`, and `status`; `price` and `details` are optional.
