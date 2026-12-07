@@ -6,6 +6,7 @@ import { apiRouter } from "./routes/api.js";
 import maintenanceRouter from "./routes/maintenance.js";
 import { servicesRouter } from "./routes/services.js";
 import { invoicesRouter } from "./routes/invoices.js";
+import { paymentsRouter } from "./routes/payments.js";
 import { connectDb } from "./db.js";
 
 dotenv.config();
@@ -35,6 +36,13 @@ app.use("/api", apiRouter);
 app.use("/api", maintenanceRouter);
 app.use("/api", servicesRouter);
 app.use("/api", invoicesRouter);
+app.use("/api", paymentsRouter);
+// Paystack webhook needs the exact raw body for signature verification
+app.use(
+  "/api/payments/webhook",
+  express.raw({ type: "*/*" }),
+  paymentsRouter,
+);
 
 // ------------------------------------------------------------------
 // Error handler
