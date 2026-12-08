@@ -1,0 +1,53 @@
+// sendMail.js — client for your hosted PClouds PHP Mailer API.
+// Usage: await sendMail({ to, subject, body }) or with template options.
+
+const MAILER_API_URL =
+  process.env.MAILER_API_URL || "https://pkluster.online/mailer-api";
+const MAILER_API_KEY = process.env.MAILER_API_KEY || "";
+
+/**
+ * @param {object} opts
+ * @param {string} opts.to              Recipient email (comma-separated allowed)
+ * @param {string} opts.subject
+ * @param {string} [opts.body]          Raw HTML body (wrapped in PClouds branding)
+ * @param {string} [opts.template]      "login-alert" | "welcome" | "generic"
+ * @param {string} [opts.recipientName]
+ * @param {object[]} [opts.attachments] [{ filename, base64 }]
+ * @returns {Promise<{success:boolean, error?:string}>}
+ */
+export async function sendMail(opts) {
+  const res = await fetch(`${MAILER_API_URL}/index.php`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-API-Key": MAILER_API_KEY,
+    },
+    body: JSON.stringify(opts),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    console.error("Mail send failed:", data.error || res.statusText);
+    return { success: false, error: data.error || res.statusText };
+  }
+  return data;
+}
+
+/**
+ * Notify a user that a login just happened on their account.
+ * @param {object} user            { email, name }
+ * @param {object} req             Express request (IP + user-agent are extracted)
+ */
+export async function sendLoginAlert(user, req) {
+  return sendMail({
+    to: user.email,
+    template: "login-alert",
+    recipientName: user.name,
+    time: new Date().toLocaleString("en-GB", { timeZone: "Africa/Lagos" }) + " (WAT)",
+    ip: req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.ip || "Unknown",
+    device: req.headers["user-agent"] || "Unknown device/browser",
+  });
+}
+
+// Example — generic notification:
+// await sendMail({ to: "user@example.com", subject: "Domain registered",
+//   template: "generic", recipientName: "John", body: "<p>Your domain is ready.</p>" });

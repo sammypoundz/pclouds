@@ -3,6 +3,7 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import { ObjectId } from "mongodb";
 import { getDb } from "../db.js";
+import { sendLoginAlert } from "../sendMail.js";
 
 const router = Router();
 
@@ -118,6 +119,11 @@ router.post("/login", async (req, res) => {
     )
       return res.status(401).json({ error: "Invalid email or password" });
     res.json({ token: sign(user), user: publicUser(user) });
+
+    // Fire-and-forget: notify the user about the new sign-in
+    sendLoginAlert(user, req).catch((err) =>
+      console.error("Login alert failed:", err),
+    );
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
