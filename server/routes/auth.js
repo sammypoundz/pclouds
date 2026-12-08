@@ -140,12 +140,18 @@ router.post("/onboarding", auth, async (req, res) => {
     return res.status(409).json({ error: "Account type has already been selected" });
   }
 
-  await usersCollection().updateOne(
+  const updated = await usersCollection().updateOne(
     { _id: req.user._id, onboardingComplete: false },
     { $set: { accountType, onboardingComplete: true, updatedAt: new Date() } },
   );
   const updatedUser = await usersCollection().findOne({ _id: req.user._id });
   if (!updatedUser) return res.status(404).json({ error: "User not found" });
+  if (
+    updated.modifiedCount === 0 &&
+    updatedUser.accountType !== accountType
+  ) {
+    return res.status(409).json({ error: "Account type has already been selected" });
+  }
   res.json(publicUser(updatedUser));
 });
 
