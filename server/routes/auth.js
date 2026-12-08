@@ -7,17 +7,28 @@ import { getDb } from "../db.js";
 const router = Router();
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
+const ACCOUNT_TYPES = new Set(["client", "developer"]);
 const sign = (user) =>
   jwt.sign({ sub: user._id, email: user.email }, JWT_SECRET, {
     expiresIn: "7d",
   });
 
-const publicUser = (u) => ({
-  id: u._id,
-  email: u.email,
-  name: u.name,
-  provider: u.provider,
-});
+const publicUser = (u) => {
+  const onboardingComplete = u.onboardingComplete !== false;
+  return {
+    id: u._id,
+    email: u.email,
+    name: u.name,
+    provider: u.provider,
+    accountType:
+      u.accountType === "developer" || u.accountType === "client"
+        ? u.accountType
+        : onboardingComplete
+          ? "client"
+          : undefined,
+    onboardingComplete,
+  };
+};
 
 const usersCollection = () => getDb().collection("users");
 
@@ -77,6 +88,7 @@ router.post("/register", async (req, res) => {
       name: name || email.split("@")[0],
       passwordHash: bcrypt.hashSync(password, 10),
       provider: "email",
+      onboardingComplete: false,
       createdAt: new Date(),
     };
     const result = await usersCollection().insertOne(user);
@@ -114,6 +126,27 @@ router.post("/login", async (req, res) => {
 
 router.get("/profile", auth, (req, res) => {
   res.json(publicUser(req.user));
+});
+
+router.post("/onboarding", auth, async (req, res) => {
+  const { accountType } = req.body || {};
+  if (!ACCOUNT_TYPES.has(accountType)) {
+    return res.status(400).json({ error: "Choose client or developer" });
+  }
+  if (req.user.onboardingComplete !== false) {
+    if (req.user.accountType === accountType) {
+      return res.json(publicUser(req.user));
+    }
+    return res.status(409).json({ error: "Account type has already been selected" });
+  }
+
+  await usersCollection().updateOne(
+    { _id: req.user._id, onboardingComplete: false },
+    { $set: { accountType, onboardingComplete: true, updatedAt: new Date() } },
+  );
+  const updatedUser = await usersCollection().findOne({ _id: req.user._id });
+  if (!updatedUser) return res.status(404).json({ error: "User not found" });
+  res.json(publicUser(updatedUser));
 });
 
 router.put("/profile", auth, async (req, res) => {
