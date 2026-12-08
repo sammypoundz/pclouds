@@ -164,10 +164,23 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       return res.status(409).json({ error: "Invoice is cancelled" });
     }
 
-    // The invoice's stored total is its per-month price; a plan charges for
-    // every month the chosen cycle covers.
+    const ngnMonthlyTotal =
+      invoice.currency === "NGN"
+        ? invoice.total
+        : invoice.equivalentCurrency === "NGN" &&
+            typeof invoice.equivalentAmount === "number" &&
+            Number.isFinite(invoice.equivalentAmount)
+          ? invoice.equivalentAmount
+          : null;
+    if (ngnMonthlyTotal === null) {
+      return res.status(400).json({
+        error: "Invoice has no NGN equivalent. Contact billing before payment.",
+      });
+    }
+
+    // Paystack charges NGN; use the stored NGN equivalent for USD invoices.
     const months = BILLING_PLANS[billingPlan].months;
-    const chargeTotal = planTotal(invoice.total, billingPlan);
+    const chargeTotal = planTotal(ngnMonthlyTotal, billingPlan);
 
     const reference = `INV-${invoice.number}-${Date.now()
       .toString(36)
@@ -182,7 +195,7 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       body: JSON.stringify({
         email: req.user.email,
         amount: toSubunit(chargeTotal),
-        currency: invoice.currency,
+        currency: "NGN",
         reference,
         callback_url: process.env.FRONTEND_URL
           ? `${process.env.FRONTEND_URL.split(",")[0].trim()}/dashboard/invoices`
@@ -213,7 +226,7 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       );
 
     await recordTransaction({
-      invoice: { ...invoice, total: chargeTotal },
+      invoice: { ...invoice, total: chargeTotal, currency: "NGN" },
       paystack: { authorizationUrl: data.data.authorization_url },
       status: "pending",
       reference,
@@ -223,7 +236,7 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       authorizationUrl: data.data.authorization_url,
       reference,
       amount: chargeTotal,
-      currency: invoice.currency,
+      currency: "NGN",
       billingPlan,
       months,
     });
