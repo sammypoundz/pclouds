@@ -47,7 +47,9 @@ export const SERVICE_VALIDATOR = {
         properties: {
           amount: { bsonType: ["int", "long", "double", "decimal"], minimum: 0 },
           currency: { enum: ["USD", "NGN"] },
-          billingCycle: { enum: ["monthly", "annual", "one-time"] },
+          billingCycle: {
+            enum: ["monthly", "quarterly", "biannual", "annual", "one-time"],
+          },
           equivalentAmount: {
             bsonType: ["int", "long", "double", "decimal"],
             minimum: 0,

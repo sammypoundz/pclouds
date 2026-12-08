@@ -11,6 +11,70 @@ const PAYSTACK_API = "https://api.paystack.co";
 
 const PAYMENT_STATUSES = new Set(["pending", "success", "failed", "abandoned"]);
 
+// Billing plans: how many months one payment covers
+const BILLING_PLANS = {
+  monthly: { label: "Monthly", months: 1 },
+  quarterly: { label: "Quarterly", months: 3 },
+  biannual: { label: "Twice Yearly", months: 6 },
+  annual: { label: "Yearly", months: 12 },
+};
+const PLAN_NAMES = new Set(Object.keys(BILLING_PLANS));
+
+// Total for a plan = per-month total × months covered
+const planTotal = (monthlyTotal, plan) =>
+  Math.round(monthlyTotal * BILLING_PLANS[plan].months * 100) / 100;
+
+// Next due date = last due date (or today) advanced by the plan length
+function nextDueDate(currentDueDate, plan) {
+  const months = BILLING_PLANS[plan].months;
+  const base = currentDueDate && !Number.isNaN(new Date(currentDueDate).getTime())
+    ? new Date(currentDueDate)
+    : new Date();
+  const next = new Date(base);
+  next.setMonth(next.getMonth() + months);
+  return next;
+}
+
+// Create the follow-up invoice for the next billing period
+async function createNextInvoice(invoice, plan) {
+  const db = getDb();
+  const months = BILLING_PLANS[plan].months;
+  const perMonth = Math.round((invoice.total / (invoice.billingMonths || 1)) * 100) / 100;
+  const items = (invoice.items || []).map((item) => ({
+    ...item,
+    amount: Math.round((item.amount / (invoice.billingMonths || 1)) * 100) / 100,
+  }));
+  const baseDate = invoice.dueDate || new Date();
+  const invoiceDate = new Date(baseDate);
+  const dueDate = nextDueDate(baseDate, plan);
+
+  const nextInvoice = {
+    userId: invoice.userId,
+    number: `${invoice.number}-R${Date.now().toString(36).toUpperCase()}`,
+    status: "unpaid",
+    currency: invoice.currency,
+    items,
+    subTotal: Math.round((invoice.subTotal / (invoice.billingMonths || 1)) * 100) / 100,
+    vatRate: invoice.vatRate,
+    vat: Math.round((invoice.vat / (invoice.billingMonths || 1)) * 100) / 100,
+    total: perMonth,
+    equivalentAmount: invoice.equivalentAmount
+      ? Math.round((invoice.equivalentAmount / (invoice.billingMonths || 1)) * 100) / 100
+      : undefined,
+    equivalentCurrency: invoice.equivalentCurrency,
+    exchangeRate: invoice.exchangeRate,
+    billingPlan: plan,
+    billingMonths: months,
+    invoiceDate,
+    dueDate,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+
+  await db.collection("invoices").insertOne(nextInvoice);
+  return nextInvoice;
+}
+
 // Amount must be in the gateway's subunit (kobo for NGN, cents for USD)
 const toSubunit = (amount) => Math.round(amount * 100);
 
@@ -45,9 +109,10 @@ async function recordTransaction({
     );
 }
 
-// Mark invoice paid once a payment succeeds
-async function markInvoicePaid(invoiceId, reference) {
+// Mark invoice paid once a payment succeeds and schedule the next one
+async function markInvoicePaid(invoice, reference) {
   const db = getDb();
+  const invoiceId = invoice._id;
   await db.collection("invoices").updateOne(
     { _id: invoiceId },
     {
@@ -60,6 +125,11 @@ async function markInvoicePaid(invoiceId, reference) {
       },
     },
   );
+  // Recurring billing: create the next invoice for the chosen plan
+  const plan = invoice.billingPlan || "monthly";
+  if (PLAN_NAMES.has(plan)) {
+    await createNextInvoice(invoice, plan);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -73,7 +143,12 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
         .status(500)
         .json({ error: "PAYSTACK_SECRET_KEY is not configured on the server" });
     }
-    const { invoiceId } = req.body || {};
+    const { invoiceId, billingPlan = "monthly" } = req.body || {};
+    if (!PLAN_NAMES.has(billingPlan)) {
+      return res.status(400).json({
+        error: `Invalid billingPlan. Use one of: ${Object.keys(BILLING_PLANS).join(", ")}`,
+      });
+    }
     if (!invoiceId || !ObjectId.isValid(invoiceId)) {
       return res.status(400).json({ error: "Valid invoiceId required" });
     }
@@ -89,6 +164,11 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       return res.status(409).json({ error: "Invoice is cancelled" });
     }
 
+    // The invoice's stored total is its per-month price; a plan charges for
+    // every month the chosen cycle covers.
+    const months = BILLING_PLANS[billingPlan].months;
+    const chargeTotal = planTotal(invoice.total, billingPlan);
+
     const reference = `INV-${invoice.number}-${Date.now()
       .toString(36)
       .toUpperCase()}`.replace(/\s+/g, "");
@@ -101,7 +181,7 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       },
       body: JSON.stringify({
         email: req.user.email,
-        amount: toSubunit(invoice.total),
+        amount: toSubunit(chargeTotal),
         currency: invoice.currency,
         reference,
         callback_url: process.env.FRONTEND_URL
@@ -123,8 +203,17 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
         .json({ error: data.message || "Paystack initialization failed" });
     }
 
+    // Remember which plan the user picked so verification/webhook can
+    // generate the right follow-up invoice.
+    await getDb()
+      .collection("invoices")
+      .updateOne(
+        { _id: invoice._id },
+        { $set: { billingPlan, billingMonths: months, updatedAt: new Date() } },
+      );
+
     await recordTransaction({
-      invoice,
+      invoice: { ...invoice, total: chargeTotal },
       paystack: { authorizationUrl: data.data.authorization_url },
       status: "pending",
       reference,
@@ -133,8 +222,10 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
     res.json({
       authorizationUrl: data.data.authorization_url,
       reference,
-      amount: invoice.total,
+      amount: chargeTotal,
       currency: invoice.currency,
+      billingPlan,
+      months,
     });
   } catch (err) {
     console.error("payments/initialize error:", err);
@@ -205,7 +296,12 @@ router.get(
       });
 
       if (status === "success" && transaction.invoiceId) {
-        await markInvoicePaid(transaction.invoiceId, reference);
+        const invoiceDoc = transaction.invoiceNumber
+          ? await getDb()
+              .collection("invoices")
+              .findOne({ _id: transaction.invoiceId })
+          : null;
+        if (invoiceDoc) await markInvoicePaid(invoiceDoc, reference);
       }
 
       const updated = await getDb()
@@ -272,7 +368,10 @@ router.post("/payments/webhook", async (req, res) => {
     });
 
     if (transaction.invoiceId) {
-      await markInvoicePaid(transaction.invoiceId, reference);
+      const invoiceDoc = await getDb()
+        .collection("invoices")
+        .findOne({ _id: transaction.invoiceId });
+      if (invoiceDoc) await markInvoicePaid(invoiceDoc, reference);
     }
 
     res.status(200).json({ received: true });

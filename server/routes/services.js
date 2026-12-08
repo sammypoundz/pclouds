@@ -14,7 +14,13 @@ const SERVICE_STATUSES = new Set([
   "expired",
 ]);
 const PRICE_CURRENCIES = new Set(["USD", "NGN"]);
-const BILLING_CYCLES = new Set(["monthly", "annual", "one-time"]);
+const BILLING_CYCLES = new Set([
+  "monthly",
+  "quarterly",
+  "biannual",
+  "annual",
+  "one-time",
+]);
 const PRICE_FIELDS = new Set([
   "amount",
   "currency",
@@ -155,6 +161,62 @@ router.post("/services", requireAdminApiKey, async (req, res) => {
   res.status(201).json({
     service: { ...service, _id: result.insertedId },
   });
+});
+
+// PATCH /api/services/:id — update an existing service (admin only)
+// Body: any of { name, status, price, details }
+router.patch("/services/:id", requireAdminApiKey, async (req, res) => {
+  const { id } = req.params;
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).json({ error: "Valid service id required" });
+  }
+  const { name, status, price, details } = req.body || {};
+
+  const update = {};
+  if (name !== undefined) {
+    if (typeof name !== "string" || !name.trim()) {
+      return res.status(400).json({ error: "Service name required" });
+    }
+    update.name = name.trim();
+  }
+  if (status !== undefined) {
+    if (!SERVICE_STATUSES.has(status)) {
+      return res.status(400).json({ error: "Invalid service status" });
+    }
+    update.status = status;
+  }
+  if (price !== undefined) {
+    if (!isValidPrice(price)) {
+      return res.status(400).json({ error: "Invalid service price" });
+    }
+    update.price = {
+      ...price,
+      ...(price.exchangeRateAsOf
+        ? { exchangeRateAsOf: new Date(price.exchangeRateAsOf) }
+        : {}),
+    };
+  }
+  if (details !== undefined) {
+    if (!isRecord(details)) {
+      return res.status(400).json({ error: "Service details must be an object" });
+    }
+    update.details = details;
+  }
+  if (Object.keys(update).length === 0) {
+    return res.status(400).json({ error: "Nothing to update" });
+  }
+
+  update.updatedAt = new Date();
+  const db = getDb();
+  const result = await db
+    .collection("services")
+    .findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: update },
+      { returnDocument: "after" },
+    );
+  if (!result) return res.status(404).json({ error: "Service not found" });
+  res.json({ service: result });
 });
 
 export { router as servicesRouter };
