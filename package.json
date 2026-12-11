@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node --watch server/index.js",
     "start": "node server/index.js",
-    "check": "node --check server/index.js && node --check server/db.js && node --check server/routes/auth.js && node --check server/routes/api.js && node --check server/routes/maintenance.js && node --check server/routes/services.js && node --check server/middleware/adminAuth.js"
+    "check": "node --check server/index.js && node --check server/db.js && node --check server/routes/auth.js && node --check server/sendMail.js && node --check server/routes/api.js && node --check server/routes/maintenance.js && node --check server/routes/services.js && node --check server/middleware/adminAuth.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

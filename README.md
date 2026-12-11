@@ -19,9 +19,16 @@ The API listens on `PORT` (default `3001`). `GET /api/health` pings MongoDB and 
 - Health check path: `/api/health`
 - Set `MONGODB_URI` and `JWT_SECRET` as Render environment secrets.
 - Set `FRONTEND_URL` to the exact deployed Vercel origin. Multiple comma-separated origins are supported.
+- Set `MAILER_API_URL` to the PHP mailer endpoint base URL and `MAILER_API_KEY` to the same secret as `API_KEY` in the mailer's `.env`.
 - Add any required SMTP environment variables in Render; never commit `.env`.
 
 The frontend must set `VITE_API_URL` to this service URL ending in `/api`.
+
+## Account security
+
+The customer security page records sign-in and security-change activity. Email two-factor authentication is enabled only after a code is verified; when enabled, email/password sign-ins require that code before a session token is issued. Codes expire after 10 minutes, allow up to five attempts, and can be requested once per minute.
+
+Set `MAILER_API_URL` and `MAILER_API_KEY` in the backend environment for verification emails. `MAILER_API_KEY` must match `API_KEY` on the PHP mailer service.
 
 ## Customer services
 

@@ -1,8 +1,13 @@
 ﻿// sendMail.js — client for your hosted PKLUSTERs PHP Mailer API.
 // Usage: await sendMail({ to, subject, body }) or with template options.
 
+import "dotenv/config";
+
 const MAILER_API_URL =
-  process.env.MAILER_API_URL || "https://pkluster.online/mailer-api";
+  (process.env.MAILER_API_URL || "https://pkluster.online/mailer-api").replace(
+    /\/+$/,
+    "",
+  );
 const MAILER_API_KEY = process.env.MAILER_API_KEY || "";
 
 /**
@@ -16,6 +21,12 @@ const MAILER_API_KEY = process.env.MAILER_API_KEY || "";
  * @returns {Promise<{success:boolean, error?:string}>}
  */
 export async function sendMail(opts) {
+  if (!MAILER_API_KEY) {
+    const error = "MAILER_API_KEY is not configured";
+    console.error("Mail send failed:", error);
+    return { success: false, error };
+  }
+
   const res = await fetch(`${MAILER_API_URL}/index.php`, {
     method: "POST",
     headers: {
@@ -24,10 +35,24 @@ export async function sendMail(opts) {
     },
     body: JSON.stringify(opts),
   });
-  const data = await res.json();
-  if (!res.ok || !data.success) {
-    console.error("Mail send failed:", data.error || res.statusText);
-    return { success: false, error: data.error || res.statusText };
+
+  const responseBody = await res.text();
+  let data;
+  try {
+    data = responseBody ? JSON.parse(responseBody) : {};
+  } catch {
+    const error = `Mailer API returned a non-JSON response (HTTP ${res.status})`;
+    console.error("Mail send failed:", error);
+    return { success: false, error };
+  }
+
+  if (!res.ok || data?.success !== true) {
+    const error =
+      typeof data?.error === "string"
+        ? data.error
+        : res.statusText || "Mail request failed";
+    console.error("Mail send failed:", error);
+    return { success: false, error };
   }
   return data;
 }

@@ -1,18 +1,29 @@
 import { Router } from "express";
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import { ObjectId } from "mongodb";
 import { getDb } from "../db.js";
-import { sendLoginAlert } from "../sendMail.js";
+import { sendLoginAlert, sendMail } from "../sendMail.js";
 
 const router = Router();
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
 const ACCOUNT_TYPES = new Set(["client", "developer"]);
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_RESEND_DELAY_MS = 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
 const sign = (user) =>
   jwt.sign({ sub: user._id, email: user.email }, JWT_SECRET, {
     expiresIn: "7d",
   });
+
+class AuthRouteError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
 
 const publicUser = (u) => {
   const onboardingComplete = u.onboardingComplete !== false;
@@ -32,11 +43,148 @@ const publicUser = (u) => {
 };
 
 const usersCollection = () => getDb().collection("users");
+const authChallengesCollection = () => getDb().collection("authChallenges");
+const securityEventsCollection = () => getDb().collection("securityEvents");
 
 const findUserId = (value) => {
   if (!value) return null;
   if (ObjectId.isValid(value)) return new ObjectId(value);
   return value;
+};
+
+const otpDigest = (challengeId, code) =>
+  createHmac("sha256", JWT_SECRET)
+    .update(`${challengeId}:${code}`)
+    .digest();
+
+const isValidOtp = (challengeId, code, storedDigest) => {
+  if (typeof code !== "string" || !/^\d{6}$/.test(code)) return false;
+  const expected = otpDigest(challengeId, code);
+  const stored = Buffer.from(storedDigest || "", "hex");
+  return stored.length === expected.length && timingSafeEqual(stored, expected);
+};
+
+const recordSecurityEvent = async (userId, event, req) => {
+  await securityEventsCollection().insertOne({
+    userId,
+    event,
+    ip: typeof req.ip === "string" ? req.ip.slice(0, 100) : "Unknown",
+    userAgent: String(req.get("user-agent") || "Unknown").slice(0, 240),
+    createdAt: new Date(),
+  });
+};
+
+const maskEmail = (email) => {
+  const [local, domain] = email.split("@");
+  return `${local.slice(0, 1)}${"*".repeat(Math.max(1, local.length - 1))}@${domain}`;
+};
+
+const issueOtpChallenge = async (user, purpose, req) => {
+  const challenges = authChallengesCollection();
+  const createdAt = new Date();
+  const recentChallenge = await challenges.findOne({
+    userId: user._id,
+    purpose,
+    createdAt: { $gt: new Date(createdAt.getTime() - OTP_RESEND_DELAY_MS) },
+  });
+  if (recentChallenge) {
+    throw new AuthRouteError(429, "A verification code was sent recently. Try again in a minute.");
+  }
+
+  const challengeId = randomBytes(32).toString("hex");
+  const code = String(randomInt(100000, 1000000));
+  const expiresAt = new Date(createdAt.getTime() + OTP_TTL_MS);
+  await challenges.insertOne({
+    _id: challengeId,
+    userId: user._id,
+    purpose,
+    codeDigest: otpDigest(challengeId, code).toString("hex"),
+    attempts: 0,
+    createdAt,
+    expiresAt,
+  });
+
+  const purposeText =
+    purpose === "login"
+      ? "sign in"
+      : purpose === "enable_2fa"
+        ? "enable two-factor authentication"
+        : "disable two-factor authentication";
+  try {
+    const result = await sendMail({
+      to: user.email,
+      subject: "Your PKLUSTERs verification code",
+      body: `<p>Use this code to ${purposeText}:</p><p style="font-size:28px;font-weight:700;letter-spacing:8px">${code}</p><p>This code expires in 10 minutes and can only be used once. If you did not request it, you can ignore this email.</p>`,
+    });
+    if (!result.success) {
+      throw new Error(result.error || "Verification email could not be sent");
+    }
+  } catch (error) {
+    await challenges.deleteOne({ _id: challengeId });
+    console.error(
+      "Unable to deliver authentication code:",
+      error instanceof Error ? error.message : error,
+    );
+    throw new AuthRouteError(502, "Unable to send a verification email right now.");
+  }
+
+  await recordSecurityEvent(
+    user._id,
+    purpose === "login" ? "signin_otp_sent" : "two_factor_otp_sent",
+    req,
+  );
+  return { challengeId, expiresAt };
+};
+
+const consumeOtpChallenge = async ({ challengeId, code, purpose, userId }) => {
+  const challenges = authChallengesCollection();
+  const challenge = await challenges.findOne({
+    _id: challengeId,
+    purpose,
+    ...(userId ? { userId } : {}),
+  });
+  if (!challenge) return { error: "Verification code is invalid or expired." };
+  if (challenge.expiresAt.getTime() <= Date.now()) {
+    await challenges.deleteOne({ _id: challengeId });
+    return { error: "Verification code is invalid or expired.", challenge };
+  }
+  if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
+    await challenges.deleteOne({ _id: challengeId });
+    return { error: "Too many attempts. Request a new verification code.", challenge };
+  }
+
+  if (!isValidOtp(challengeId, code, challenge.codeDigest)) {
+    const attempts = challenge.attempts + 1;
+    await challenges.updateOne(
+      { _id: challengeId, attempts: challenge.attempts },
+      { $inc: { attempts: 1 } },
+    );
+    if (attempts >= OTP_MAX_ATTEMPTS) {
+      await challenges.deleteOne({ _id: challengeId });
+      return { error: "Too many attempts. Request a new verification code.", challenge };
+    }
+    return { error: "The verification code is incorrect.", challenge };
+  }
+
+  const consumed = await challenges.deleteOne({
+    _id: challengeId,
+    purpose,
+    codeDigest: challenge.codeDigest,
+    expiresAt: { $gt: new Date() },
+    ...(userId ? { userId } : {}),
+  });
+  if (consumed.deletedCount !== 1) {
+    return { error: "Verification code is invalid or expired.", challenge };
+  }
+  return { challenge };
+};
+
+const respondToAuthError = (res, error, message) => {
+  if (error instanceof AuthRouteError) {
+    return res.status(error.status).json({ error: error.message });
+  }
+  console.error(message, error);
+  return res.status(500).json({ error: "Internal server error" });
 };
 
 // Attach req.user (the MongoDB document) when a valid Bearer token is present
@@ -108,16 +256,31 @@ router.post("/register", async (req, res) => {
 router.post("/login", async (req, res) => {
   try {
     const { email, password } = req.body || {};
+    const normalizedEmail =
+      typeof email === "string" ? email.trim().toLowerCase() : "";
     const user = await usersCollection().findOne(
-      { email: (email || "").toLowerCase() },
+      { email: normalizedEmail },
       { collation: { locale: "en", strength: 2 } },
     );
     if (
       !user ||
       !user.passwordHash ||
       !bcrypt.compareSync(password || "", user.passwordHash)
-    )
+    ) {
+      if (user) await recordSecurityEvent(user._id, "signin_failed", req);
       return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    if (user.twoFactorEnabled === true) {
+      const { challengeId } = await issueOtpChallenge(user, "login", req);
+      return res.json({
+        requiresTwoFactor: true,
+        challengeId,
+        email: maskEmail(user.email),
+      });
+    }
+
+    await recordSecurityEvent(user._id, "signin_success", req);
     res.json({ token: sign(user), user: publicUser(user) });
 
     // Fire-and-forget: notify the user about the new sign-in
@@ -125,8 +288,144 @@ router.post("/login", async (req, res) => {
       console.error("Login alert failed:", err),
     );
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    respondToAuthError(res, err, "Login failed");
+  }
+});
+
+router.post("/login/verify-otp", async (req, res) => {
+  try {
+    const { challengeId, code } = req.body || {};
+    if (
+      typeof challengeId !== "string" ||
+      !/^[a-f0-9]{64}$/.test(challengeId)
+    ) {
+      return res.status(400).json({ error: "Verification code is invalid or expired." });
+    }
+
+    const result = await consumeOtpChallenge({
+      challengeId,
+      code,
+      purpose: "login",
+    });
+    const challenge = result.challenge;
+    const user = challenge
+      ? await usersCollection().findOne({ _id: challenge.userId })
+      : null;
+    if (result.error || !user || user.twoFactorEnabled !== true) {
+      if (challenge) {
+        await recordSecurityEvent(challenge.userId, "signin_otp_failed", req);
+      }
+      return res.status(401).json({
+        error: result.error || "Verification code is invalid or expired.",
+      });
+    }
+
+    await recordSecurityEvent(user._id, "signin_success", req);
+    res.json({ token: sign(user), user: publicUser(user) });
+    sendLoginAlert(user, req).catch((err) =>
+      console.error("Login alert failed:", err),
+    );
+  } catch (err) {
+    respondToAuthError(res, err, "Login verification failed");
+  }
+});
+
+router.get("/security", auth, async (req, res) => {
+  try {
+    const events = await securityEventsCollection()
+      .find({ userId: req.user._id })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .project({ event: 1, ip: 1, userAgent: 1, createdAt: 1 })
+      .toArray();
+    res.json({
+      twoFactorEnabled: req.user.twoFactorEnabled === true,
+      events,
+    });
+  } catch (err) {
+    respondToAuthError(res, err, "Unable to load security data");
+  }
+});
+
+router.post("/security/two-factor/challenge", auth, async (req, res) => {
+  try {
+    const { action } = req.body || {};
+    if (action !== "enable" && action !== "disable") {
+      return res.status(400).json({ error: "Choose whether to enable or disable two-factor authentication." });
+    }
+
+    const user = await usersCollection().findOne({ _id: req.user._id });
+    if (!user) return res.status(404).json({ error: "User not found" });
+    if (action === "enable" && (user.provider !== "email" || !user.passwordHash)) {
+      return res.status(400).json({
+        error: "Email code verification is available for email-and-password sign-ins only.",
+      });
+    }
+    if (action === "enable" && user.twoFactorEnabled === true) {
+      return res.status(409).json({ error: "Two-factor authentication is already enabled." });
+    }
+    if (action === "disable" && user.twoFactorEnabled !== true) {
+      return res.status(409).json({ error: "Two-factor authentication is already disabled." });
+    }
+
+    const purpose = action === "enable" ? "enable_2fa" : "disable_2fa";
+    const { challengeId } = await issueOtpChallenge(user, purpose, req);
+    res.json({ challengeId, email: maskEmail(user.email) });
+  } catch (err) {
+    respondToAuthError(res, err, "Unable to start two-factor verification");
+  }
+});
+
+router.post("/security/two-factor/verify", auth, async (req, res) => {
+  try {
+    const { challengeId, code } = req.body || {};
+    if (
+      typeof challengeId !== "string" ||
+      !/^[a-f0-9]{64}$/.test(challengeId)
+    ) {
+      return res.status(400).json({ error: "Verification code is invalid or expired." });
+    }
+
+    const challenges = authChallengesCollection();
+    const challenge = await challenges.findOne({
+      _id: challengeId,
+      userId: req.user._id,
+      purpose: { $in: ["enable_2fa", "disable_2fa"] },
+    });
+    if (!challenge) {
+      return res.status(400).json({ error: "Verification code is invalid or expired." });
+    }
+
+    const result = await consumeOtpChallenge({
+      challengeId,
+      code,
+      purpose: challenge.purpose,
+      userId: req.user._id,
+    });
+    if (result.error) {
+      await recordSecurityEvent(req.user._id, "two_factor_otp_failed", req);
+      return res.status(400).json({ error: result.error });
+    }
+
+    const enabled = challenge.purpose === "enable_2fa";
+    await usersCollection().updateOne(
+      { _id: req.user._id },
+      { $set: { twoFactorEnabled: enabled, updatedAt: new Date() } },
+    );
+    if (!enabled) {
+      await challenges.deleteMany({
+        userId: req.user._id,
+        purpose: "login",
+      });
+    }
+    await recordSecurityEvent(
+      req.user._id,
+      enabled ? "two_factor_enabled" : "two_factor_disabled",
+      req,
+    );
+    res.json({ twoFactorEnabled: enabled });
+  } catch (err) {
+    respondToAuthError(res, err, "Unable to update two-factor authentication");
   }
 });
 

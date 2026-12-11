@@ -98,6 +98,20 @@ async function ensureIndexes() {
       { unique: true, collation: { locale: "en", strength: 2 } },
     );
 
+  await db.collection("authChallenges").createIndex(
+    { expiresAt: 1 },
+    { expireAfterSeconds: 0 },
+  );
+  await db.collection("authChallenges").createIndex({
+    userId: 1,
+    purpose: 1,
+    createdAt: -1,
+  });
+  await db.collection("securityEvents").createIndex({
+    userId: 1,
+    createdAt: -1,
+  });
+
   const serviceCollection = await db
     .listCollections({ name: "services" }, { nameOnly: true })
     .toArray();
