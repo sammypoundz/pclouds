@@ -1,4 +1,4 @@
-import express from "express";
+﻿import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import { authRouter } from "./routes/auth.js";
@@ -62,5 +62,5 @@ try {
 
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
-  console.log(`pclouds backend listening on http://localhost:${PORT}`);
+  console.log(`PKLUSTERs backend listening on http://localhost:${PORT}`);
 });

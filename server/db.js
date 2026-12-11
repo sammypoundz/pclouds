@@ -1,4 +1,4 @@
-// server/db.js — MongoDB connection (Atlas)
+﻿// server/db.js — MongoDB connection (Atlas)
 import "dotenv/config";
 import { MongoClient, ServerApiVersion } from "mongodb";
 
@@ -75,7 +75,7 @@ export const SERVICE_VALIDATOR = {
 export async function connectDb() {
   if (!client) return null;
   await client.connect();
-  // Database name comes from the connection string path (…mongodb.net/pclouds)
+  // Database name comes from the connection string path (…mongodb.net/PKLUSTERs)
   db = client.db();
   console.log(`Connected to MongoDB: ${db.databaseName}`);
   await ensureIndexes();

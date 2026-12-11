@@ -1,4 +1,4 @@
-// server/routes/maintenance.js
+﻿// server/routes/maintenance.js
 // Email API: notifies all platform users about scheduled server maintenance.
 // Reuses the SMTP settings from your notification_helper.php (via .env).
 
@@ -47,7 +47,7 @@ function buildMaintenanceHtml({ userName, startsAt, endsAt, message }) {
 <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
   <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
     <div style="border-bottom: 2px solid #0066cc; padding-bottom: 10px; margin-bottom: 20px;">
-      <h2 style="margin:0;">PCLOUDs</h2>
+      <h2 style="margin:0;">PKLUSTERs</h2>
     </div>
     <h3 style="color:#b45309;">&#9888; Scheduled Server Maintenance Notice</h3>
     <p>${greeting}</p>
@@ -60,9 +60,9 @@ function buildMaintenanceHtml({ userName, startsAt, endsAt, message }) {
     <p>No action is required on your part — all data will remain safe, and services
        will resume automatically once the maintenance is complete.</p>
     <p>We apologise for any inconvenience this may cause, and we thank you for your patience.</p>
-    <p style="margin-top:24px;">Kind regards,<br/><strong>PCLOUDs Technical Team</strong></p>
+    <p style="margin-top:24px;">Kind regards,<br/><strong>PKLUSTERs Technical Team</strong></p>
     <div style="margin-top:30px; padding-top:10px; border-top:1px solid #ddd; font-size:12px; color:#777; text-align:center;">
-      <p>PCLOUDs &copy; ${new Date().getFullYear()} | <a href="https://pclouds.online">pclouds.online</a></p>
+      <p>PKLUSTERs &copy; ${new Date().getFullYear()} | <a href="https://PKLUSTERs.online">PKLUSTERs.online</a></p>
     </div>
   </div>
 </body>
@@ -170,8 +170,8 @@ router.post("/maintenance/notify", requireAdminApiKey, async (req, res) => {
 
 function SMTP_USER_FALLBACK() {
   return process.env.SMTP_USER
-    ? `PCLOUDs <${process.env.SMTP_USER}>`
-    : "PCLOUDs <no-reply@localhost>";
+    ? `PKLUSTERs <${process.env.SMTP_USER}>`
+    : "PKLUSTERs <no-reply@localhost>";
 }
 
 export default router;

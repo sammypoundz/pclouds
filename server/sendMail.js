@@ -1,4 +1,4 @@
-// sendMail.js — client for your hosted PClouds PHP Mailer API.
+﻿// sendMail.js — client for your hosted PKLUSTERs PHP Mailer API.
 // Usage: await sendMail({ to, subject, body }) or with template options.
 
 const MAILER_API_URL =
@@ -9,7 +9,7 @@ const MAILER_API_KEY = process.env.MAILER_API_KEY || "";
  * @param {object} opts
  * @param {string} opts.to              Recipient email (comma-separated allowed)
  * @param {string} opts.subject
- * @param {string} [opts.body]          Raw HTML body (wrapped in PClouds branding)
+ * @param {string} [opts.body]          Raw HTML body (wrapped in PKLUSTERs branding)
  * @param {string} [opts.template]      "login-alert" | "welcome" | "generic"
  * @param {string} [opts.recipientName]
  * @param {object[]} [opts.attachments] [{ filename, base64 }]
