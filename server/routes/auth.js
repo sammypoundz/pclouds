@@ -13,6 +13,23 @@ const ACCOUNT_TYPES = new Set(["client", "developer"]);
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_RESEND_DELAY_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const ADDRESS_FIELD_LIMITS = {
+  street: 200,
+  city: 100,
+  state: 100,
+  postalCode: 20,
+  country: 80,
+};
+
+const TAX_FIELD_LIMITS = {
+  taxId: 50,
+  taxName: 100,
+  taxAddress: 200,
+};
+
+const INVOICE_PREF_FIELD_LIMITS = {
+  invoiceEmail: 100,
+};
 const sign = (user) =>
   jwt.sign({ sub: user._id, email: user.email }, JWT_SECRET, {
     expiresIn: "7d",
@@ -24,6 +41,59 @@ class AuthRouteError extends Error {
     this.status = status;
   }
 }
+
+const publicAddress = (address = {}) =>
+  Object.fromEntries(
+    Object.keys(ADDRESS_FIELD_LIMITS).map((field) => [
+      field,
+      typeof address[field] === "string" ? address[field] : "",
+    ]),
+  );
+
+const normalizeAddress = (address, current = {}) => {
+  if (!address || typeof address !== "object" || Array.isArray(address)) {
+    return null;
+  }
+  const normalized = {};
+  for (const [field, maxLength] of Object.entries(ADDRESS_FIELD_LIMITS)) {
+    const value = Object.prototype.hasOwnProperty.call(address, field)
+      ? address[field]
+      : current[field] || "";
+    if (typeof value !== "string" || value.length > maxLength) return null;
+    normalized[field] = value.trim();
+  }
+  return normalized;
+};
+
+const normalizeTaxInfo = (info, current = {}) => {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return null;
+  const normalized = {};
+  for (const [field, maxLength] of Object.entries(TAX_FIELD_LIMITS)) {
+    const value = Object.prototype.hasOwnProperty.call(info, field)
+      ? info[field]
+      : current[field] || "";
+    if (typeof value !== "string" || value.length > maxLength) return null;
+    normalized[field] = value.trim();
+  }
+  return normalized;
+};
+
+const normalizeInvoicePrefs = (prefs, current = {}) => {
+  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return null;
+  const normalized = {};
+  normalized.receiveEmailInvoices = Object.prototype.hasOwnProperty.call(
+    prefs,
+    "receiveEmailInvoices"
+  )
+    ? !!prefs.receiveEmailInvoices
+    : !!current.receiveEmailInvoices;
+  const invoiceEmail = Object.prototype.hasOwnProperty.call(prefs, "invoiceEmail")
+    ? prefs.invoiceEmail
+    : current.invoiceEmail || "";
+  if (typeof invoiceEmail !== "string" || invoiceEmail.length > 100) return null;
+  normalized.invoiceEmail = invoiceEmail.trim();
+  return normalized;
+};
 
 const publicUser = (u) => {
   const onboardingComplete = u.onboardingComplete !== false;
@@ -39,6 +109,31 @@ const publicUser = (u) => {
           ? "client"
           : undefined,
     onboardingComplete,
+    billingAddress: publicAddress(u.billingAddress),
+    residentialAddress: publicAddress(u.residentialAddress),
+    taxInformation: u.taxInformation
+      ? {
+          taxId: typeof u.taxInformation.taxId === "string" ? u.taxInformation.taxId : "",
+          taxName:
+            typeof u.taxInformation.taxName === "string"
+              ? u.taxInformation.taxName
+              : "",
+          taxAddress:
+            typeof u.taxInformation.taxAddress === "string"
+              ? u.taxInformation.taxAddress
+              : "",
+        }
+      : { taxId: "", taxName: "", taxAddress: "" },
+    invoicePreferences: u.invoicePreferences
+      ? {
+          receiveEmailInvoices: !!u.invoicePreferences.receiveEmailInvoices,
+          invoiceEmail:
+            typeof u.invoicePreferences.invoiceEmail === "string"
+              ? u.invoicePreferences.invoiceEmail
+              : "",
+        }
+      : { receiveEmailInvoices: false, invoiceEmail: "" },
+    currency: "NGN",
   };
 };
 
@@ -107,9 +202,11 @@ const issueOtpChallenge = async (user, purpose, req) => {
   const purposeText =
     purpose === "login"
       ? "sign in"
-      : purpose === "enable_2fa"
-        ? "enable two-factor authentication"
-        : "disable two-factor authentication";
+      : purpose === "reset_password"
+        ? "reset your password"
+        : purpose === "enable_2fa"
+          ? "enable two-factor authentication"
+          : "disable two-factor authentication";
   try {
     const result = await sendMail({
       to: user.email,
@@ -130,7 +227,11 @@ const issueOtpChallenge = async (user, purpose, req) => {
 
   await recordSecurityEvent(
     user._id,
-    purpose === "login" ? "signin_otp_sent" : "two_factor_otp_sent",
+    purpose === "login"
+      ? "signin_otp_sent"
+      : purpose === "reset_password"
+        ? "password_reset_otp_sent"
+        : "two_factor_otp_sent",
     req,
   );
   return { challengeId, expiresAt };
@@ -238,6 +339,8 @@ router.post("/register", async (req, res) => {
       passwordHash: bcrypt.hashSync(password, 10),
       provider: "email",
       onboardingComplete: false,
+      billingAddress: publicAddress(),
+      residentialAddress: publicAddress(),
       createdAt: new Date(),
     };
     const result = await usersCollection().insertOne(user);
@@ -327,6 +430,145 @@ router.post("/login/verify-otp", async (req, res) => {
     );
   } catch (err) {
     respondToAuthError(res, err, "Login verification failed");
+  }
+});
+
+// Resend a login OTP code for an existing (unexpired) login challenge
+router.post("/auth/login/resend-otp", async (req, res) => {
+  try {
+    const { challengeId } = req.body || {};
+    if (
+      typeof challengeId !== "string" ||
+      !/^[a-f0-9]{64}$/.test(challengeId)
+    ) {
+      return res.status(400).json({ error: "Invalid challenge" });
+    }
+
+    const challenges = authChallengesCollection();
+    const challenge = await challenges.findOne({
+      _id: challengeId,
+      purpose: { $in: ["login", "reset_password"] },
+    });
+    if (!challenge) {
+      return res.status(400).json({ error: "Verification code is invalid or expired." });
+    }
+    if (challenge.expiresAt.getTime() <= Date.now()) {
+      await challenges.deleteOne({ _id: challengeId });
+      return res.status(400).json({ error: "Verification code is invalid or expired." });
+    }
+
+    const user = await usersCollection().findOne({ _id: challenge.userId });
+    if (!user) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    // Respect the resend delay measured from the original challenge creation
+    const now = new Date();
+    if (now.getTime() - challenge.createdAt.getTime() < OTP_RESEND_DELAY_MS) {
+      const waitSeconds = Math.ceil(
+        (OTP_RESEND_DELAY_MS - (now.getTime() - challenge.createdAt.getTime())) / 1000
+      );
+      return res.status(429).json({
+        error: `Please wait ${waitSeconds} second${waitSeconds !== 1 ? "s" : ""} before requesting a new code.`,
+      });
+    }
+
+    // Invalidate the old challenge and issue a fresh code
+    await challenges.deleteOne({ _id: challengeId });
+    const { challengeId: newChallengeId, expiresAt } = await issueOtpChallenge(
+      user,
+      challenge.purpose === "reset_password" ? "reset_password" : "login",
+      req
+    );
+    res.json({
+      challengeId: newChallengeId,
+      email: maskEmail(user.email),
+      expiresAt,
+    });
+  } catch (err) {
+    respondToAuthError(res, err, "Resend OTP failed");
+  }
+});
+
+// Forgot password — send a reset-password OTP to the user's email
+router.post("/auth/forgot-password", async (req, res) => {
+  try {
+    const { email } = req.body || {};
+    const normalizedEmail =
+      typeof email === "string" ? email.trim().toLowerCase() : "";
+    if (!normalizedEmail || !EMAIL_RE.test(normalizedEmail)) {
+      return res.status(400).json({ error: "Valid email required" });
+    }
+
+    // Don't reveal whether the email exists
+    const user = await usersCollection().findOne(
+      { email: normalizedEmail },
+      { collation: { locale: "en", strength: 2 } }
+    );
+    if (!user || !user.passwordHash) {
+      return res.json({
+        message:
+          "If an account with that email exists, a reset code has been sent.",
+      });
+    }
+
+    const { challengeId, expiresAt } = await issueOtpChallenge(
+      user,
+      "reset_password",
+      req
+    );
+    res.json({
+      message: "A password reset code has been sent to your email.",
+      challengeId,
+      email: maskEmail(user.email),
+      expiresAt,
+    });
+  } catch (err) {
+    respondToAuthError(res, err, "Forgot password failed");
+  }
+});
+
+// Reset password — verify the reset OTP and set a new password
+router.post("/auth/reset-password", async (req, res) => {
+  try {
+    const { challengeId, code, newPassword } = req.body || {};
+    if (
+      typeof challengeId !== "string" ||
+      !/^[a-f0-9]{64}$/.test(challengeId)
+    ) {
+      return res.status(400).json({ error: "Invalid challenge" });
+    }
+    if (!newPassword || newPassword.length < PASSWORD_MIN) {
+      return res.status(400).json({
+        error: `Password must be at least ${PASSWORD_MIN} characters`,
+      });
+    }
+
+    const result = await consumeOtpChallenge({
+      challengeId,
+      code,
+      purpose: "reset_password",
+    });
+    const challenge = result.challenge;
+    if (result.error || !challenge) {
+      return res.status(400).json({
+        error: result.error || "Verification code is invalid or expired.",
+      });
+    }
+
+    const user = await usersCollection().findOne({ _id: challenge.userId });
+    if (!user) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    await usersCollection().updateOne(
+      { _id: user._id },
+      { $set: { passwordHash: bcrypt.hashSync(newPassword, 10), updatedAt: new Date() } }
+    );
+    await recordSecurityEvent(user._id, "password_reset", req);
+    res.json({ message: "Your password has been reset successfully." });
+  } catch (err) {
+    respondToAuthError(res, err, "Reset password failed");
   }
 });
 
@@ -461,10 +703,23 @@ router.post("/onboarding", auth, async (req, res) => {
 });
 
 router.put("/profile", auth, async (req, res) => {
-  const { name, email } = req.body || {};
-  if (email !== undefined && !EMAIL_RE.test(email))
+  const {
+    name,
+    email,
+    billingAddress,
+    residentialAddress,
+    taxInformation,
+    invoicePreferences,
+    currency,
+  } = req.body || {};
+  if (name !== undefined && (typeof name !== "string" || name.trim().length > 100))
+    return res.status(400).json({ error: "Name must be 100 characters or fewer" });
+  if (email !== undefined && (typeof email !== "string" || !EMAIL_RE.test(email)))
     return res.status(400).json({ error: "Valid email required" });
+  if (currency !== undefined && currency !== "NGN")
+    return res.status(400).json({ error: "Account currency is fixed to NGN" });
   const user = await usersCollection().findOne({ _id: req.user._id });
+  if (!user) return res.status(404).json({ error: "User not found" });
 
   if (email !== undefined) {
     const clash = await usersCollection().findOne(
@@ -475,8 +730,36 @@ router.put("/profile", auth, async (req, res) => {
   }
 
   const update = {};
-  if (name !== undefined) update.name = name;
+  if (name !== undefined) update.name = name.trim();
   if (email !== undefined) update.email = email.toLowerCase();
+  if (billingAddress !== undefined) {
+    const normalized = normalizeAddress(billingAddress, user.billingAddress);
+    if (!normalized) {
+      return res.status(400).json({ error: "Billing address contains invalid or oversized fields" });
+    }
+    update.billingAddress = normalized;
+  }
+  if (residentialAddress !== undefined) {
+    const normalized = normalizeAddress(residentialAddress, user.residentialAddress);
+    if (!normalized) {
+      return res.status(400).json({ error: "Residential address contains invalid or oversized fields" });
+    }
+    update.residentialAddress = normalized;
+  }
+  if (taxInformation !== undefined) {
+    const normalized = normalizeTaxInfo(taxInformation, user.taxInformation);
+    if (!normalized) {
+      return res.status(400).json({ error: "Tax information contains invalid or oversized fields" });
+    }
+    update.taxInformation = normalized;
+  }
+  if (invoicePreferences !== undefined) {
+    const normalized = normalizeInvoicePrefs(invoicePreferences, user.invoicePreferences);
+    if (!normalized) {
+      return res.status(400).json({ error: "Invoice preferences contain invalid or oversized fields" });
+    }
+    update.invoicePreferences = normalized;
+  }
   await usersCollection().updateOne({ _id: user._id }, { $set: update });
   const updated = { ...user, ...update, _id: user._id };
   res.json(publicUser(updated));
