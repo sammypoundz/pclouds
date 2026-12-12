@@ -434,7 +434,7 @@ router.post("/login/verify-otp", async (req, res) => {
 });
 
 // Resend a login OTP code for an existing (unexpired) login challenge
-router.post("/auth/login/resend-otp", async (req, res) => {
+router.post("/login/resend-otp", async (req, res) => {
   try {
     const { challengeId } = req.body || {};
     if (
@@ -491,7 +491,7 @@ router.post("/auth/login/resend-otp", async (req, res) => {
 });
 
 // Forgot password — send a reset-password OTP to the user's email
-router.post("/auth/forgot-password", async (req, res) => {
+router.post("/forgot-password", async (req, res) => {
   try {
     const { email } = req.body || {};
     const normalizedEmail =
@@ -529,7 +529,7 @@ router.post("/auth/forgot-password", async (req, res) => {
 });
 
 // Reset password — verify the reset OTP and set a new password
-router.post("/auth/reset-password", async (req, res) => {
+router.post("/reset-password", async (req, res) => {
   try {
     const { challengeId, code, newPassword } = req.body || {};
     if (
