@@ -109,7 +109,8 @@ async function recordTransaction({
     );
 }
 
-// Mark invoice paid once a payment succeeds and schedule the next one
+// Mark invoice paid once a payment succeeds and schedule the next one.
+// Returns the newly created next invoice (if any).
 async function markInvoicePaid(invoice, reference) {
   const db = getDb();
   const invoiceId = invoice._id;
@@ -128,8 +129,9 @@ async function markInvoicePaid(invoice, reference) {
   // Recurring billing: create the next invoice for the chosen plan
   const plan = invoice.billingPlan || "monthly";
   if (PLAN_NAMES.has(plan)) {
-    await createNextInvoice(invoice, plan);
+    return createNextInvoice(invoice, plan);
   }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +264,7 @@ router.get(
           });
       }
       const { reference } = req.params;
+      let nextInvoiceNumber;
 
       const transaction = await getDb()
         .collection("transactions")
@@ -270,7 +273,11 @@ router.get(
         return res.status(404).json({ error: "Transaction not found" });
       }
       if (transaction.status === "success") {
-        return res.json({ status: "success", transaction });
+        return res.json({
+          status: "success",
+          transaction,
+          nextInvoiceNumber: null,
+        });
       }
 
       const response = await fetch(
@@ -314,13 +321,16 @@ router.get(
               .collection("invoices")
               .findOne({ _id: transaction.invoiceId })
           : null;
-        if (invoiceDoc) await markInvoicePaid(invoiceDoc, reference);
+        if (invoiceDoc) {
+          const nextInvoice = await markInvoicePaid(invoiceDoc, reference);
+          if (nextInvoice) nextInvoiceNumber = nextInvoice.number;
+        }
       }
 
       const updated = await getDb()
         .collection("transactions")
         .findOne({ reference });
-      res.json({ status, transaction: updated });
+      res.json({ status, transaction: updated, nextInvoiceNumber });
     } catch (err) {
       console.error("payments/verify error:", err);
       res.status(500).json({ error: "Internal server error" });
