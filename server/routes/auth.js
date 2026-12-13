@@ -787,4 +787,157 @@ router.put("/password", auth, async (req, res) => {
   res.json({ ok: true });
 });
 
+// ------------------------------------------------------------------
+// GitHub OAuth (Sign in / Sign up with GitHub)
+// ------------------------------------------------------------------
+const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID;
+const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET;
+// Public URL of the frontend — users land here after GitHub authenticates them.
+const FRONTEND_BASE_URL = process.env.FRONTEND_URL || "https://pkluster.online";
+
+// Build the absolute callback URL GitHub should redirect back to.
+// Respects standard forward-proxy headers (Render, etc.) plus the Host header.
+const githubCallbackUrl = (req) => {
+  const proto =
+    req.headers["x-forwarded-proto"] ||
+    (req.socket && req.socket.encrypted ? "https" : "http");
+  const host = req.headers["x-forwarded-host"] || req.headers.host || "";
+  return `${proto}://${host}/api/auth/github/callback`;
+};
+
+router.get("/github", async (req, res) => {
+  if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
+    return res.status(500).json({ error: "GitHub OAuth is not configured on the server." });
+  }
+  const params = new URLSearchParams({
+    client_id: GITHUB_CLIENT_ID,
+    redirect_uri: githubCallbackUrl(req),
+    scope: "read:user user:email",
+  });
+  res.redirect(`https://github.com/login/oauth/authorize?${params.toString()}`);
+});
+
+router.get("/github/callback", async (req, res) => {
+  try {
+    const { code, error } = req.query || {};
+    if (error) throw new AuthRouteError(400, `GitHub authorization failed: ${error}`);
+    if (!code || typeof code !== "string") {
+      throw new AuthRouteError(400, "Missing authorization code from GitHub.");
+    }
+
+    // 1. Exchange the authorization code for a GitHub access token
+    const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        client_id: GITHUB_CLIENT_ID,
+        client_secret: GITHUB_CLIENT_SECRET,
+        code,
+        redirect_uri: githubCallbackUrl(req),
+      }),
+    });
+    const tokenData = await tokenRes.json();
+    if (!tokenRes.ok || tokenData.error || !tokenData.access_token) {
+      throw new AuthRouteError(
+        400,
+        `Failed to exchange GitHub code: ${tokenData.error_description || tokenData.error || "unknown error"}`,
+      );
+    }
+    const accessToken = tokenData.access_token;
+
+    // 2. Fetch the GitHub user profile
+    const profileRes = await fetch("https://api.github.com/user", {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "User-Agent": "PKLUSTERs",
+      },
+    });
+    if (!profileRes.ok) throw new AuthRouteError(400, "Failed to fetch GitHub profile.");
+    const profile = await profileRes.json();
+
+    // 3. Resolve a verified primary email (profile.email can be null)
+    let email = profile.email;
+    if (!email) {
+      const emailRes = await fetch("https://api.github.com/user/emails", {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "User-Agent": "PKLUSTERs",
+        },
+      });
+      if (emailRes.ok) {
+        const emails = await emailRes.json();
+        const primary = Array.isArray(emails)
+          ? emails.find((e) => e.primary && e.verified)
+          : undefined;
+        if (primary) email = primary.email;
+      }
+    }
+    if (!email) {
+      throw new AuthRouteError(
+        400,
+        "GitHub account has no verified primary email. Add a verified email to your GitHub account and try again.",
+      );
+    }
+
+    const normalizedEmail = email.toLowerCase();
+
+    // 4. Find or create the user account (link by email)
+    const existing = await usersCollection().findOne(
+      { email: normalizedEmail },
+      { collation: { locale: "en", strength: 2 } },
+    );
+    const isNew = !existing;
+    let user;
+    if (isNew) {
+      const newUser = {
+        email: normalizedEmail,
+        name: profile.name || profile.login || email.split("@")[0],
+        provider: "github",
+        githubId: String(profile.id),
+        avatar: profile.avatar_url || null,
+        onboardingComplete: false,
+        billingAddress: publicAddress(),
+        residentialAddress: publicAddress(),
+        createdAt: new Date(),
+      };
+      const result = await usersCollection().insertOne(newUser);
+      user = { ...newUser, _id: result.insertedId };
+    } else {
+      // Link/update GitHub info without touching an existing email password
+      await usersCollection().updateOne(
+        { _id: existing._id },
+        {
+          $set: {
+            provider: "github",
+            githubId: String(profile.id),
+            avatar: profile.avatar_url || existing.avatar || null,
+            updatedAt: new Date(),
+          },
+        },
+      );
+      user = { ...existing, provider: "github", githubId: String(profile.id) };
+    }
+
+    await recordSecurityEvent(
+      user._id,
+      isNew ? "signup_github" : "signin_success_github",
+      req,
+    );
+
+    const token = sign(user);
+    const userProfile = publicUser(user);
+
+    // 5. Redirect back to the frontend callback with the JWT + user payload
+    const callback = new URL(`${FRONTEND_BASE_URL}/auth/callback`);
+    callback.searchParams.set("token", token);
+    callback.searchParams.set("user", encodeURIComponent(JSON.stringify(userProfile)));
+    res.redirect(callback.toString());
+  } catch (err) {
+    respondToAuthError(res, err, "GitHub callback failed");
+  }
+});
+
 export { auth as authenticateUser, router as authRouter };
