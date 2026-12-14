@@ -792,11 +792,8 @@ router.put("/password", auth, async (req, res) => {
 // ------------------------------------------------------------------
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID;
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET;
-// Public URL of the frontend — users land here after GitHub authenticates them.
 const FRONTEND_BASE_URL = process.env.FRONTEND_URL || "https://pkluster.online";
 
-// Build the absolute callback URL GitHub should redirect back to.
-// Respects standard forward-proxy headers (Render, etc.) plus the Host header.
 const githubCallbackUrl = (req) => {
   const proto =
     req.headers["x-forwarded-proto"] ||
@@ -825,7 +822,6 @@ router.get("/github/callback", async (req, res) => {
       throw new AuthRouteError(400, "Missing authorization code from GitHub.");
     }
 
-    // 1. Exchange the authorization code for a GitHub access token
     const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
       method: "POST",
       headers: {
@@ -848,7 +844,6 @@ router.get("/github/callback", async (req, res) => {
     }
     const accessToken = tokenData.access_token;
 
-    // 2. Fetch the GitHub user profile
     const profileRes = await fetch("https://api.github.com/user", {
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -858,7 +853,6 @@ router.get("/github/callback", async (req, res) => {
     if (!profileRes.ok) throw new AuthRouteError(400, "Failed to fetch GitHub profile.");
     const profile = await profileRes.json();
 
-    // 3. Resolve a verified primary email (profile.email can be null)
     let email = profile.email;
     if (!email) {
       const emailRes = await fetch("https://api.github.com/user/emails", {
@@ -884,7 +878,6 @@ router.get("/github/callback", async (req, res) => {
 
     const normalizedEmail = email.toLowerCase();
 
-    // 4. Find or create the user account (link by email)
     const existing = await usersCollection().findOne(
       { email: normalizedEmail },
       { collation: { locale: "en", strength: 2 } },
@@ -906,7 +899,6 @@ router.get("/github/callback", async (req, res) => {
       const result = await usersCollection().insertOne(newUser);
       user = { ...newUser, _id: result.insertedId };
     } else {
-      // Link/update GitHub info without touching an existing email password
       await usersCollection().updateOne(
         { _id: existing._id },
         {
@@ -927,10 +919,21 @@ router.get("/github/callback", async (req, res) => {
       req,
     );
 
+    // If two-factor authentication is enforced, require OTP verification
+    // before issuing the session token — same flow as email login.
+    if (user.twoFactorEnabled === true) {
+      const { challengeId } = await issueOtpChallenge(user, "login", req);
+      const callback = new URL(`${FRONTEND_BASE_URL}/auth/callback`);
+      callback.searchParams.set("requiresTwoFactor", "true");
+      callback.searchParams.set("challengeId", challengeId);
+      callback.searchParams.set("email", maskEmail(user.email));
+      res.redirect(callback.toString());
+      return;
+    }
+
     const token = sign(user);
     const userProfile = publicUser(user);
 
-    // 5. Redirect back to the frontend callback with the JWT + user payload
     const callback = new URL(`${FRONTEND_BASE_URL}/auth/callback`);
     callback.searchParams.set("token", token);
     callback.searchParams.set("user", encodeURIComponent(JSON.stringify(userProfile)));
