@@ -383,7 +383,7 @@ function buildInvoiceDocument(invoice, transactions, user) {
   );
   ops.push(
     drawText({
-      text: "PClouds",
+      text: "PKLUSTERs",
       x: left + 32,
       y: logoTop - 18,
       size: 20,
@@ -402,12 +402,12 @@ function buildInvoiceDocument(invoice, transactions, user) {
 
   const contactX = width - M - 150;
   const contact = [
-    ["PClouds Limited", true],
-    ["14 Cloud Avenue, Ikeja", false],
-    ["Lagos, Nigeria", false],
-    ["billing@pclouds.host", false],
-    ["+234 800 000 0000", false],
-    ["www.pclouds.host", false],
+    ["PKLUSTERs (Pty) Ltd", true],
+    ["12 Rivonia Road, Sandton", false],
+    ["Johannesburg, 2196, South Africa", false],
+    ["billing@pkluster.online", false],
+    ["+27 11 000 0000", false],
+    ["www.pkluster.online", false],
   ];
   let cy = height - M;
   for (const [line, bold] of contact) {
@@ -706,7 +706,7 @@ function buildInvoiceDocument(invoice, transactions, user) {
 
 function footerOps(generated, page, pageCount, width) {
   const genText = `PDF Generated on ${generated}`;
-  const brand = `PClouds  |  www.pclouds.host  |  Page ${page} of ${pageCount}`;
+  const brand = `PKLUSTERs  |  www.pkluster.online  |  Page ${page} of ${pageCount}`;
   return [
     drawRect({ x: 0, y: 0, w: width, h: 28, fill: GREY_FILL }),
     drawText({
