@@ -3,6 +3,7 @@ import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { getDb, getMongoClient } from "../db.js";
 import { authenticateUser } from "./auth.js";
+import { getPaystackNgnCharge, toPaystackKobo } from "../paymentAmounts.js";
 
 const router = Router();
 
@@ -19,10 +20,6 @@ const BILLING_PLANS = {
   annual: { label: "Yearly", months: 12 },
 };
 const PLAN_NAMES = new Set(Object.keys(BILLING_PLANS));
-
-// Total for a plan = per-month total × months covered
-const planTotal = (monthlyTotal, plan) =>
-  Math.round(monthlyTotal * BILLING_PLANS[plan].months * 100) / 100;
 
 // Next due date = last due date (or today) advanced by the plan length
 function nextDueDate(currentDueDate, plan) {
@@ -111,9 +108,6 @@ async function createNextInvoice(invoice, plan) {
   }
   return nextInvoice;
 }
-
-// Amount must be in the gateway's subunit (kobo for NGN, cents for USD)
-const toSubunit = (amount) => Math.round(amount * 100);
 
 // Helper — record (or update) a transaction document
 async function recordTransaction({
@@ -207,25 +201,20 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       return res.status(400).json({ error: "This invoice covers one annual billing period; select the annual plan." });
     }
 
-    const ngnMonthlyTotal =
-      invoice.currency === "NGN"
-        ? invoice.total
-        : invoice.equivalentCurrency === "NGN" &&
-            typeof invoice.equivalentAmount === "number" &&
-            Number.isFinite(invoice.equivalentAmount)
-          ? invoice.equivalentAmount
-          : null;
-    if (ngnMonthlyTotal === null) {
+    const chargeTotal = getPaystackNgnCharge(invoice, billingPlan);
+    if (chargeTotal === null) {
       return res.status(400).json({
-        error: "Invoice has no NGN equivalent. Contact billing before payment.",
+        error: "Invoice has no valid NGN amount for this billing plan. Contact billing before payment.",
       });
     }
 
-    // Paystack charges NGN; use the stored NGN equivalent for USD invoices.
     const months = BILLING_PLANS[billingPlan].months;
-    const chargeTotal = invoice.annualPeriodTotal === true
-      ? ngnMonthlyTotal
-      : planTotal(ngnMonthlyTotal, billingPlan);
+    const amountKobo = toPaystackKobo(chargeTotal);
+    if (amountKobo === null) {
+      return res.status(400).json({
+        error: "Invoice amount is outside Paystack's supported range.",
+      });
+    }
 
     const reference = `INV-${invoice.number}-${Date.now()
       .toString(36)
@@ -239,7 +228,7 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       },
       body: JSON.stringify({
         email: req.user.email,
-        amount: toSubunit(chargeTotal),
+        amount: amountKobo,
         currency: "NGN",
         reference,
         callback_url: process.env.FRONTEND_URL
