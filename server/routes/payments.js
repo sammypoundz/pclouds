@@ -1,7 +1,7 @@
 // server/routes/payments.js — Paystack invoice payments + transaction records
 import { Router } from "express";
 import { ObjectId } from "mongodb";
-import { getDb } from "../db.js";
+import { getDb, getMongoClient } from "../db.js";
 import { authenticateUser } from "./auth.js";
 
 const router = Router();
@@ -50,6 +50,7 @@ async function createNextInvoice(invoice, plan) {
 
   const nextInvoice = {
     userId: invoice.userId,
+    ...(invoice.clusterId ? { clusterId: invoice.clusterId } : {}),
     number: `${invoice.number}-R${Date.now().toString(36).toUpperCase()}`,
     status: "unpaid",
     currency: invoice.currency,
@@ -71,7 +72,33 @@ async function createNextInvoice(invoice, plan) {
     updatedAt: new Date(),
   };
 
-  await db.collection("invoices").insertOne(nextInvoice);
+  if (invoice.clusterId) {
+    const session = getMongoClient().startSession();
+    try {
+      await session.withTransaction(async () => {
+        const cluster = await db.collection("clusters").findOne(
+          { _id: invoice.clusterId },
+          { session, projection: { ownerId: 1 } },
+        );
+        if (cluster) {
+          const clusterLock = await db.collection("clusters").updateOne(
+            { _id: invoice.clusterId, ownerId: cluster.ownerId },
+            { $inc: { billingRevision: 1 } },
+            { session },
+          );
+          if (clusterLock.modifiedCount !== 1) {
+            throw new Error("Cluster ownership changed while scheduling recurring billing");
+          }
+          nextInvoice.userId = cluster.ownerId;
+        }
+        await db.collection("invoices").insertOne(nextInvoice, { session });
+      });
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    await db.collection("invoices").insertOne(nextInvoice);
+  }
   return nextInvoice;
 }
 

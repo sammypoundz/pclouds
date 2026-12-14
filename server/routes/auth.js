@@ -4,7 +4,11 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import { ObjectId } from "mongodb";
 import { getDb } from "../db.js";
-import { sendLoginAlert, sendMail } from "../sendMail.js";
+import {
+  sendLoginAlert,
+  sendMail,
+  sendWelcomeEmail,
+} from "../sendMail.js";
 
 const router = Router();
 
@@ -133,6 +137,7 @@ const publicUser = (u) => {
               : "",
         }
       : { receiveEmailInvoices: false, invoiceEmail: "" },
+    emailVerified: u.emailVerified === true,
     currency: "NGN",
   };
 };
@@ -140,6 +145,47 @@ const publicUser = (u) => {
 const usersCollection = () => getDb().collection("users");
 const authChallengesCollection = () => getDb().collection("authChallenges");
 const securityEventsCollection = () => getDb().collection("securityEvents");
+
+const sendWelcomeOnce = async (user) => {
+  let claim;
+  try {
+    claim = await usersCollection().updateOne(
+      {
+        _id: user._id,
+        emailVerified: true,
+        welcomeEmailStatus: { $nin: ["sending", "sent"] },
+      },
+      { $set: { welcomeEmailStatus: "sending", welcomeEmailClaimedAt: new Date() } },
+    );
+  } catch {
+    console.error("Could not claim the welcome email delivery.");
+    return false;
+  }
+  if (claim.modifiedCount !== 1) return false;
+  try {
+    const delivery = await sendWelcomeEmail(user);
+    if (!delivery.success) throw new Error("Welcome email delivery failed");
+    await usersCollection().updateOne(
+      { _id: user._id, welcomeEmailStatus: "sending" },
+      {
+        $set: { welcomeEmailStatus: "sent", welcomeEmailSentAt: new Date() },
+        $unset: { welcomeEmailClaimedAt: "" },
+      },
+    );
+    return true;
+  } catch {
+    try {
+      await usersCollection().updateOne(
+        { _id: user._id, welcomeEmailStatus: "sending" },
+        { $set: { welcomeEmailStatus: "failed" }, $unset: { welcomeEmailClaimedAt: "" } },
+      );
+    } catch {
+      console.error("Could not update the welcome email delivery status.");
+    }
+    console.error("Welcome email delivery failed.");
+    return false;
+  }
+};
 
 const findUserId = (value) => {
   if (!value) return null;
@@ -204,13 +250,17 @@ const issueOtpChallenge = async (user, purpose, req) => {
       ? "sign in"
       : purpose === "reset_password"
         ? "reset your password"
+        : purpose === "verify_email"
+          ? "verify your PKLUSTERs email address"
         : purpose === "enable_2fa"
           ? "enable two-factor authentication"
           : "disable two-factor authentication";
   try {
     const result = await sendMail({
       to: user.email,
-      subject: "Your PKLUSTERs verification code",
+      subject: purpose === "verify_email"
+        ? "Verify your PKLUSTERs email address"
+        : "Your PKLUSTERs verification code",
       body: `<p>Use this code to ${purposeText}:</p><p style="font-size:28px;font-weight:700;letter-spacing:8px">${code}</p><p>This code expires in 10 minutes and can only be used once. If you did not request it, you can ignore this email.</p>`,
     });
     if (!result.success) {
@@ -231,6 +281,8 @@ const issueOtpChallenge = async (user, purpose, req) => {
       ? "signin_otp_sent"
       : purpose === "reset_password"
         ? "password_reset_otp_sent"
+        : purpose === "verify_email"
+          ? "email_verification_otp_sent"
         : "two_factor_otp_sent",
     req,
   );
@@ -314,16 +366,16 @@ const PASSWORD_MIN = 8;
 router.post("/register", async (req, res) => {
   try {
     const { email, password, name } = req.body || {};
-    if (!email || !EMAIL_RE.test(email))
+    if (typeof email !== "string" || !EMAIL_RE.test(email.trim()))
       return res.status(400).json({ error: "Valid email required" });
-    if (!password || password.length < PASSWORD_MIN)
+    if (typeof password !== "string" || password.length < PASSWORD_MIN)
       return res
         .status(400)
         .json({
           error: `Password must be at least ${PASSWORD_MIN} characters`,
         });
 
-    const normalizedEmail = email.toLowerCase();
+    const normalizedEmail = email.trim().toLowerCase();
     const existing = await usersCollection().findOne(
       { email: normalizedEmail },
       { collation: { locale: "en", strength: 2 } },
@@ -335,9 +387,12 @@ router.post("/register", async (req, res) => {
 
     const user = {
       email: normalizedEmail,
-      name: name || email.split("@")[0],
+      name: typeof name === "string" && name.trim()
+        ? name.trim().slice(0, 100)
+        : normalizedEmail.split("@")[0],
       passwordHash: bcrypt.hashSync(password, 10),
       provider: "email",
+      emailVerified: false,
       onboardingComplete: false,
       billingAddress: publicAddress(),
       residentialAddress: publicAddress(),
@@ -345,7 +400,20 @@ router.post("/register", async (req, res) => {
     };
     const result = await usersCollection().insertOne(user);
     const saved = { ...user, _id: result.insertedId };
-    res.status(201).json({ token: sign(saved), user: publicUser(saved) });
+    let verificationChallengeId;
+    try {
+      const challenge = await issueOtpChallenge(saved, "verify_email", req);
+      verificationChallengeId = challenge.challengeId;
+    } catch {
+      console.error("New account email verification could not be delivered.");
+    }
+    await recordSecurityEvent(saved._id, "signup_email", req);
+    res.status(201).json({
+      token: sign(saved),
+      user: publicUser(saved),
+      verificationEmailSent: Boolean(verificationChallengeId),
+      verificationChallengeId,
+    });
   } catch (err) {
     if (err.code === 11000)
       return res
@@ -353,6 +421,63 @@ router.post("/register", async (req, res) => {
         .json({ error: "An account with this email already exists" });
     console.error(err);
     res.status(500).json({ error: "Internal server error", detail: err.message });
+  }
+});
+
+router.post("/email/verification/send", auth, async (req, res) => {
+  try {
+    if (req.user.emailVerified === true) {
+      if (req.user.welcomeEmailStatus === "failed") {
+        await sendWelcomeOnce(req.user);
+      }
+      return res.json({ ok: true, alreadyVerified: true });
+    }
+    const { challengeId, expiresAt } = await issueOtpChallenge(
+      req.user,
+      "verify_email",
+      req,
+    );
+    res.json({
+      ok: true,
+      challengeId,
+      expiresAt,
+      email: maskEmail(req.user.email),
+    });
+  } catch (error) {
+    respondToAuthError(res, error, "Email verification request failed");
+  }
+});
+
+router.post("/email/verification/verify", auth, async (req, res) => {
+  try {
+    const { challengeId, code } = req.body || {};
+    if (typeof challengeId !== "string" || !/^[a-f0-9]{64}$/.test(challengeId)) {
+      return res.status(400).json({ error: "Verification code is invalid or expired." });
+    }
+    const result = await consumeOtpChallenge({
+      challengeId,
+      code,
+      purpose: "verify_email",
+      userId: req.user._id,
+    });
+    if (result.error) {
+      return res.status(400).json({ error: result.error });
+    }
+    const update = await usersCollection().updateOne(
+      { _id: req.user._id, email: req.user.email },
+      { $set: { emailVerified: true, emailVerifiedAt: new Date(), updatedAt: new Date() } },
+    );
+    if (update.matchedCount !== 1) {
+      return res.status(409).json({ error: "The account email changed. Request a new verification code." });
+    }
+    await recordSecurityEvent(req.user._id, "email_verified", req);
+
+    await sendWelcomeOnce({ ...req.user, emailVerified: true });
+
+    const updatedUser = await usersCollection().findOne({ _id: req.user._id });
+    res.json({ ok: true, user: publicUser(updatedUser) });
+  } catch (error) {
+    respondToAuthError(res, error, "Email verification failed");
   }
 });
 
@@ -731,7 +856,13 @@ router.put("/profile", auth, async (req, res) => {
 
   const update = {};
   if (name !== undefined) update.name = name.trim();
-  if (email !== undefined) update.email = email.toLowerCase();
+  if (email !== undefined) {
+    update.email = email.trim().toLowerCase();
+    if (update.email !== user.email) {
+      update.emailVerified = false;
+      update.emailVerifiedAt = null;
+    }
+  }
   if (billingAddress !== undefined) {
     const normalized = normalizeAddress(billingAddress, user.billingAddress);
     if (!normalized) {
@@ -854,8 +985,9 @@ router.get("/github/callback", async (req, res) => {
     const profile = await profileRes.json();
 
     let email = profile.email;
+    let emailRes;
     if (!email) {
-      const emailRes = await fetch("https://api.github.com/user/emails", {
+      emailRes = await fetch("https://api.github.com/user/emails", {
         headers: {
           Authorization: `Bearer ${accessToken}`,
           "User-Agent": "PKLUSTERs",
@@ -876,6 +1008,26 @@ router.get("/github/callback", async (req, res) => {
       );
     }
 
+    const verifiedEmailRes = emailRes || await fetch("https://api.github.com/user/emails", {
+      headers: {
+        Authorization: `******`,
+        "User-Agent": "PKLUSTERs",
+      },
+    });
+    if (!verifiedEmailRes.ok) {
+      throw new AuthRouteError(400, "Unable to verify a primary email address with GitHub.");
+    }
+    const verifiedEmails = await verifiedEmailRes.json();
+    const verifiedPrimary = Array.isArray(verifiedEmails)
+      ? verifiedEmails.find((entry) => entry.primary === true && entry.verified === true)
+      : undefined;
+    if (!verifiedPrimary?.email) {
+      throw new AuthRouteError(
+        400,
+        "GitHub account has no verified primary email. Add a verified email to your GitHub account and try again.",
+      );
+    }
+    email = verifiedPrimary.email;
     const normalizedEmail = email.toLowerCase();
 
     const existing = await usersCollection().findOne(
@@ -889,6 +1041,7 @@ router.get("/github/callback", async (req, res) => {
         email: normalizedEmail,
         name: profile.name || profile.login || email.split("@")[0],
         provider: "github",
+        emailVerified: true,
         githubId: String(profile.id),
         avatar: profile.avatar_url || null,
         onboardingComplete: false,
@@ -904,13 +1057,15 @@ router.get("/github/callback", async (req, res) => {
         {
           $set: {
             provider: "github",
+            emailVerified: true,
+            emailVerifiedAt: existing.emailVerifiedAt || new Date(),
             githubId: String(profile.id),
             avatar: profile.avatar_url || existing.avatar || null,
             updatedAt: new Date(),
           },
         },
       );
-      user = { ...existing, provider: "github", githubId: String(profile.id) };
+      user = { ...existing, provider: "github", emailVerified: true, githubId: String(profile.id) };
     }
 
     await recordSecurityEvent(
@@ -918,6 +1073,8 @@ router.get("/github/callback", async (req, res) => {
       isNew ? "signup_github" : "signin_success_github",
       req,
     );
+
+    if (isNew) await sendWelcomeOnce(user);
 
     // If two-factor authentication is enforced, require OTP verification
     // before issuing the session token — same flow as email login.

@@ -90,6 +90,13 @@ export function getDb() {
   return db;
 }
 
+export function getMongoClient() {
+  if (!client || !db) {
+    throw new Error("Database client is not connected.");
+  }
+  return client;
+}
+
 async function ensureIndexes() {
   await db
     .collection("users")
@@ -111,6 +118,18 @@ async function ensureIndexes() {
     userId: 1,
     createdAt: -1,
   });
+  await db.collection("clusters").createIndex({ ownerId: 1, updatedAt: -1 });
+  await db.collection("clusterResources").createIndex({ clusterId: 1, createdAt: -1 });
+  await db.collection("invoices").createIndex({ clusterId: 1, userId: 1 });
+  await db.collection("resourceTransfers").createIndex({ fromUserId: 1, createdAt: -1 });
+  await db.collection("resourceTransfers").createIndex({ toUserId: 1, createdAt: -1 });
+  await db.collection("resourceTransferChallenges").createIndex(
+    { expiresAt: 1 },
+    { expireAfterSeconds: 0 },
+  );
+  await db.collection("resourceTransferChallenges").createIndex(
+    { transferId: 1, createdAt: -1 },
+  );
 
   const serviceCollection = await db
     .listCollections({ name: "services" }, { nameOnly: true })

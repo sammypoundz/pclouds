@@ -8,6 +8,8 @@ import { servicesRouter } from "./routes/services.js";
 import { invoicesRouter } from "./routes/invoices.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { supportRouter } from "./routes/support.js";
+import { clustersRouter } from "./routes/clusters.js";
+import { resourceTransfersRouter } from "./routes/resourceTransfers.js";
 import { connectDb } from "./db.js";
 
 dotenv.config();
@@ -43,6 +45,8 @@ app.use("/api/auth", authRouter);
 app.use("/api", apiRouter);
 app.use("/api", maintenanceRouter);
 app.use("/api", servicesRouter);
+app.use("/api", clustersRouter);
+app.use("/api", resourceTransfersRouter);
 app.use("/api", invoicesRouter);
 // Paystack webhook needs the exact raw body for signature verification —
 // it MUST be mounted before the generic payments router below, which would

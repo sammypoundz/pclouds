@@ -1,6 +1,6 @@
 ﻿import { Router } from "express";
 import { ObjectId } from "mongodb";
-import { getDb } from "../db.js";
+import { getDb, getMongoClient } from "../db.js";
 import { authenticateUser } from "./auth.js";
 import { requireAdminApiKey } from "../middleware/adminAuth.js";
 
@@ -150,6 +150,7 @@ router.post("/invoices", requireAdminApiKey, async (req, res) => {
     dueDate,
     status = "unpaid",
     exchangeRate,
+    clusterId,
   } = req.body || {};
 
   if (!number || typeof number !== "string" || !number.trim()) {
@@ -183,12 +184,32 @@ router.post("/invoices", requireAdminApiKey, async (req, res) => {
   if (!INVOICE_STATUSES.has(status)) {
     return res.status(400).json({ error: "Invalid invoice status" });
   }
-  if (!ObjectId.isValid(userId)) {
-    return res.status(400).json({ error: "Valid userId required" });
-  }
-
   const db = getDb();
-  const ownerId = new ObjectId(userId);
+  let ownerId;
+  let linkedClusterId;
+  const requestedOwnerId = userId !== undefined && ObjectId.isValid(userId)
+    ? new ObjectId(userId)
+    : null;
+  if (clusterId !== undefined) {
+    if (!ObjectId.isValid(clusterId)) {
+      return res.status(400).json({ error: "Valid clusterId required" });
+    }
+    linkedClusterId = new ObjectId(clusterId);
+    const cluster = await db.collection("clusters").findOne({
+      _id: linkedClusterId,
+      deletedAt: { $exists: false },
+    });
+    if (!cluster) return res.status(404).json({ error: "Cluster not found" });
+    ownerId = cluster.ownerId;
+    if (userId !== undefined && (!requestedOwnerId || !requestedOwnerId.equals(ownerId))) {
+      return res.status(409).json({ error: "Invoice userId must match the cluster owner" });
+    }
+  } else {
+    if (!ObjectId.isValid(userId)) {
+      return res.status(400).json({ error: "Valid userId required" });
+    }
+    ownerId = new ObjectId(userId);
+  }
   const ownerExists = await db
     .collection("users")
     .findOne({ _id: ownerId }, { projection: { _id: 1 } });
@@ -196,13 +217,15 @@ router.post("/invoices", requireAdminApiKey, async (req, res) => {
     return res.status(404).json({ error: "User not found" });
   }
 
-  const duplicate = await db
-    .collection("invoices")
-    .findOne({ number: number.trim(), userId: ownerId });
-  if (duplicate) {
-    return res
-      .status(409)
-      .json({ error: "Invoice number already exists for this user" });
+  if (!linkedClusterId) {
+    const duplicate = await db
+      .collection("invoices")
+      .findOne({ number: number.trim(), userId: ownerId });
+    if (duplicate) {
+      return res
+        .status(409)
+        .json({ error: "Invoice number already exists for this user" });
+    }
   }
 
   const invoiceDateValue = invoiceDate ? new Date(invoiceDate) : new Date();
@@ -220,6 +243,7 @@ router.post("/invoices", requireAdminApiKey, async (req, res) => {
 
   const invoice = {
     userId: ownerId,
+    ...(linkedClusterId ? { clusterId: linkedClusterId } : {}),
     number: number.trim(),
     status,
     currency,
@@ -242,9 +266,61 @@ router.post("/invoices", requireAdminApiKey, async (req, res) => {
     updatedAt: new Date(),
   };
 
-  const result = await db.collection("invoices").insertOne(invoice);
+  let insertedId;
+  if (linkedClusterId) {
+    const session = getMongoClient().startSession();
+    try {
+      await session.withTransaction(async () => {
+        const currentCluster = await db.collection("clusters").findOne(
+          { _id: linkedClusterId, deletedAt: { $exists: false } },
+          { session },
+        );
+        if (!currentCluster) {
+          const error = new Error("Cluster not found");
+          error.status = 404;
+          throw error;
+        }
+        if (requestedOwnerId && !requestedOwnerId.equals(currentCluster.ownerId)) {
+          const error = new Error("Invoice userId must match the cluster owner");
+          error.status = 409;
+          throw error;
+        }
+        const duplicate = await db.collection("invoices").findOne(
+          { number: number.trim(), userId: currentCluster.ownerId },
+          { session },
+        );
+        if (duplicate) {
+          const error = new Error("Invoice number already exists for this user");
+          error.status = 409;
+          throw error;
+        }
+        const clusterLock = await db.collection("clusters").updateOne(
+          { _id: linkedClusterId, ownerId: currentCluster.ownerId },
+          { $inc: { billingRevision: 1 } },
+          { session },
+        );
+        if (clusterLock.modifiedCount !== 1) {
+          const error = new Error("Cluster ownership changed while creating the invoice");
+          error.status = 409;
+          throw error;
+        }
+        invoice.userId = currentCluster.ownerId;
+        const result = await db.collection("invoices").insertOne(invoice, { session });
+        insertedId = result.insertedId;
+      });
+    } catch (error) {
+      if (error.status) return res.status(error.status).json({ error: error.message });
+      console.error("Cluster invoice transaction failed; no invoice was created.");
+      return res.status(503).json({ error: "Could not safely associate the invoice with the current cluster owner." });
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    const result = await db.collection("invoices").insertOne(invoice);
+    insertedId = result.insertedId;
+  }
   res.status(201).json({
-    invoice: { ...invoice, _id: result.insertedId },
+    invoice: { ...invoice, _id: insertedId },
   });
 });
 
