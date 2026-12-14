@@ -923,7 +923,9 @@ router.put("/password", auth, async (req, res) => {
 // ------------------------------------------------------------------
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID;
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET;
-const FRONTEND_BASE_URL = process.env.FRONTEND_URL || "https://pkluster.online";
+const FRONTEND_BASE_URL =
+  (process.env.FRONTEND_URL || "https://pkluster.online").split(",")[0].trim() ||
+  "https://pkluster.online";
 
 const githubCallbackUrl = (req) => {
   const proto =
@@ -946,6 +948,7 @@ router.get("/github", async (req, res) => {
 });
 
 router.get("/github/callback", async (req, res) => {
+  let failureStage = "validating callback";
   try {
     const { code, error } = req.query || {};
     if (error) throw new AuthRouteError(400, `GitHub authorization failed: ${error}`);
@@ -953,6 +956,7 @@ router.get("/github/callback", async (req, res) => {
       throw new AuthRouteError(400, "Missing authorization code from GitHub.");
     }
 
+    failureStage = "exchanging authorization code";
     const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
       method: "POST",
       headers: {
@@ -966,7 +970,12 @@ router.get("/github/callback", async (req, res) => {
         redirect_uri: githubCallbackUrl(req),
       }),
     });
-    const tokenData = await tokenRes.json();
+    let tokenData;
+    try {
+      tokenData = await tokenRes.json();
+    } catch {
+      throw new AuthRouteError(502, "GitHub returned an invalid token response. Please try again.");
+    }
     if (!tokenRes.ok || tokenData.error || !tokenData.access_token) {
       throw new AuthRouteError(
         400,
@@ -975,6 +984,7 @@ router.get("/github/callback", async (req, res) => {
     }
     const accessToken = tokenData.access_token;
 
+    failureStage = "fetching GitHub profile";
     const profileRes = await fetch("https://api.github.com/user", {
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -984,8 +994,11 @@ router.get("/github/callback", async (req, res) => {
     if (!profileRes.ok) throw new AuthRouteError(400, "Failed to fetch GitHub profile.");
     const profile = await profileRes.json();
 
+    failureStage = "verifying GitHub email";
     let email = profile.email;
     let emailRes;
+    let verifiedEmails;
+    let fetchedVerifiedEmails = false;
     if (!email) {
       emailRes = await fetch("https://api.github.com/user/emails", {
         headers: {
@@ -994,9 +1007,10 @@ router.get("/github/callback", async (req, res) => {
         },
       });
       if (emailRes.ok) {
-        const emails = await emailRes.json();
-        const primary = Array.isArray(emails)
-          ? emails.find((e) => e.primary && e.verified)
+        verifiedEmails = await emailRes.json();
+        fetchedVerifiedEmails = true;
+        const primary = Array.isArray(verifiedEmails)
+          ? verifiedEmails.find((entry) => entry.primary && entry.verified)
           : undefined;
         if (primary) email = primary.email;
       }
@@ -1017,7 +1031,7 @@ router.get("/github/callback", async (req, res) => {
     if (!verifiedEmailRes.ok) {
       throw new AuthRouteError(400, "Unable to verify a primary email address with GitHub.");
     }
-    const verifiedEmails = await verifiedEmailRes.json();
+    if (!fetchedVerifiedEmails) verifiedEmails = await verifiedEmailRes.json();
     const verifiedPrimary = Array.isArray(verifiedEmails)
       ? verifiedEmails.find((entry) => entry.primary === true && entry.verified === true)
       : undefined;
@@ -1030,6 +1044,7 @@ router.get("/github/callback", async (req, res) => {
     email = verifiedPrimary.email;
     const normalizedEmail = email.toLowerCase();
 
+    failureStage = "loading or creating account";
     const existing = await usersCollection().findOne(
       { email: normalizedEmail },
       { collation: { locale: "en", strength: 2 } },
@@ -1074,12 +1089,15 @@ router.get("/github/callback", async (req, res) => {
       req,
     );
 
+    failureStage = "sending welcome email";
     if (isNew) await sendWelcomeOnce(user);
 
     // If two-factor authentication is enforced, require OTP verification
     // before issuing the session token — same flow as email login.
     if (user.twoFactorEnabled === true) {
+      failureStage = "issuing two-factor challenge";
       const { challengeId } = await issueOtpChallenge(user, "login", req);
+      failureStage = "building frontend redirect";
       const callback = new URL(`${FRONTEND_BASE_URL}/auth/callback`);
       callback.searchParams.set("requiresTwoFactor", "true");
       callback.searchParams.set("challengeId", challengeId);
@@ -1088,15 +1106,17 @@ router.get("/github/callback", async (req, res) => {
       return;
     }
 
+    failureStage = "issuing session token";
     const token = sign(user);
     const userProfile = publicUser(user);
 
+    failureStage = "building frontend redirect";
     const callback = new URL(`${FRONTEND_BASE_URL}/auth/callback`);
     callback.searchParams.set("token", token);
     callback.searchParams.set("user", encodeURIComponent(JSON.stringify(userProfile)));
     res.redirect(callback.toString());
   } catch (err) {
-    respondToAuthError(res, err, "GitHub callback failed");
+    respondToAuthError(res, err, `GitHub callback failed during ${failureStage}`);
   }
 });
 

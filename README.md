@@ -19,6 +19,7 @@ The API listens on `PORT` (default `3001`). `GET /api/health` pings MongoDB and 
 - Health check path: `/api/health`
 - Set `MONGODB_URI` and `JWT_SECRET` as Render environment secrets.
 - Set `FRONTEND_URL` to the exact deployed Vercel origin. Multiple comma-separated origins are supported.
+- Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` from the GitHub OAuth App in Render. Register `https://pclouds.onrender.com/api/auth/github/callback` as the app's authorization callback URL.
 - Set `MAILER_API_URL` to the PHP mailer endpoint base URL and `MAILER_API_KEY` to the same secret as `API_KEY` in the mailer's `.env`.
 - Set `CLUSTER_ADMIN_EMAIL` to the verified account permitted to manage all clusters (defaults to `sagbo1035@gmail.com`).
 - Set `RESOURCE_TRANSFER_SECRET` to a separate, strong random secret used to hash transfer verification codes.
@@ -41,6 +42,10 @@ MongoDB stores clusters in `clusters`, attached infrastructure in `clusterResour
 - `GET /api/clusters` lists all live clusters for the verified configured administrator and only owned/assigned clusters for other signed-in users.
 - `GET /api/clusters/:id`, `/health`, `/activity`, and `/billing` are restricted to the administrator or the assigned owner.
 - `POST`, `PUT`, `DELETE /api/clusters/:id` and `POST`/`DELETE /api/clusters/:id/resources...` require the configured, verified administrator email. The ownership check is server-side; UI visibility is not the security boundary.
+- Administrators may assign a cluster to an existing account with `ownerId`; cluster resources inherit that owner. External resources can store provider, category, service type, original-currency price, billing cycle/duration, specifications, and an idempotency key. `PUT /api/clusters/:id/resources/:resourceId` is administrator-only for resource edits, including pricing.
+- Cluster billing responses include the cluster's subscriptions and annual totals grouped by original currency. These amounts are not combined or converted; cluster-linked invoices and Paystack payments remain separately account- and currency-scoped.
+- User service inventory supports `external` records. Services linked to a cluster are excluded from standalone transfer selection and follow the cluster owner when an administrator-approved cluster transfer completes.
+- Invoices marked `annualPeriodTotal` represent a full annual charge and require the annual Paystack plan; recurring invoices preserve that period total and use the invoice's stored NGN equivalent when applicable.
 - `GET /api/resource-transfers/resources`, `/pending`, and `/history` provide account-scoped inventory and transfer state. `POST /api/resource-transfers` starts a request; `POST /:id/resend` and `/verify` are authorized to either the request sender or recipient as appropriate; only the sender may `POST /:id/confirm`.
 - Recipient verification uses a six-digit random code, an HMAC digest, a ten-minute expiry, five attempts, a one-minute resend delay, and at most three resends. Codes are not returned to the browser or written to application logs.
 - Resource transfers use a MongoDB transaction. The database must support transactions (MongoDB Atlas/replica set). If the transaction cannot run, the API returns an error without applying partial ownership changes. Historical invoices and transaction records remain with the account that incurred them; cluster-linked future recurring invoices use the cluster's current owner.

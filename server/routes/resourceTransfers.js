@@ -46,7 +46,10 @@ const publicResource = ({ id, kind, name, type, status, parentClusterId, monthly
 async function loadTransferableResources(userId) {
   const db = getDb();
   const [services, clusters] = await Promise.all([
-    db.collection("services").find({ userId }).sort({ createdAt: -1 }).toArray(),
+    db.collection("services")
+      .find({ userId, "details.clusterId": { $exists: false } })
+      .sort({ createdAt: -1 })
+      .toArray(),
     db.collection("clusters").find({ ownerId: userId, deletedAt: { $exists: false } })
       .sort({ updatedAt: -1 }).toArray(),
   ]);
@@ -522,6 +525,21 @@ router.post("/resource-transfers/:id/confirm", authenticateUser, async (req, res
             const error = new Error("A selected cluster changed ownership. No resources were transferred.");
             error.status = 409;
             throw error;
+          }
+          await db.collection("clusterResources").updateMany(
+            { clusterId, deletedAt: { $exists: false } },
+            { $set: { ownerId: transfer.toUserId, updatedAt: new Date() } },
+            { session },
+          );
+          const linkedServiceIds = currentChildren
+            .map((child) => child.serviceId)
+            .filter(Boolean);
+          if (linkedServiceIds.length) {
+            await db.collection("services").updateMany(
+              { _id: { $in: linkedServiceIds }, userId: transfer.fromUserId },
+              { $set: { userId: transfer.toUserId, updatedAt: new Date() } },
+              { session },
+            );
           }
         }
       }

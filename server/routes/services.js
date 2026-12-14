@@ -6,7 +6,7 @@ import { requireAdminApiKey } from "../middleware/adminAuth.js";
 
 const router = Router();
 
-const SERVICE_TYPES = new Set(["domain", "hosting", "ssl"]);
+const SERVICE_TYPES = new Set(["domain", "hosting", "ssl", "external"]);
 const SERVICE_STATUSES = new Set([
   "active",
   "pending",

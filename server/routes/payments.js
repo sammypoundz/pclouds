@@ -39,10 +39,13 @@ function nextDueDate(currentDueDate, plan) {
 async function createNextInvoice(invoice, plan) {
   const db = getDb();
   const months = BILLING_PLANS[plan].months;
+  const isPeriodTotal = invoice.annualPeriodTotal === true;
   const perMonth = Math.round((invoice.total / (invoice.billingMonths || 1)) * 100) / 100;
   const items = (invoice.items || []).map((item) => ({
     ...item,
-    amount: Math.round((item.amount / (invoice.billingMonths || 1)) * 100) / 100,
+    amount: isPeriodTotal
+      ? item.amount
+      : Math.round((item.amount / (invoice.billingMonths || 1)) * 100) / 100,
   }));
   const baseDate = invoice.dueDate || new Date();
   const invoiceDate = new Date(baseDate);
@@ -55,17 +58,24 @@ async function createNextInvoice(invoice, plan) {
     status: "unpaid",
     currency: invoice.currency,
     items,
-    subTotal: Math.round((invoice.subTotal / (invoice.billingMonths || 1)) * 100) / 100,
+    subTotal: isPeriodTotal
+      ? invoice.subTotal
+      : Math.round((invoice.subTotal / (invoice.billingMonths || 1)) * 100) / 100,
     vatRate: invoice.vatRate,
-    vat: Math.round((invoice.vat / (invoice.billingMonths || 1)) * 100) / 100,
-    total: perMonth,
+    vat: isPeriodTotal
+      ? invoice.vat
+      : Math.round((invoice.vat / (invoice.billingMonths || 1)) * 100) / 100,
+    total: isPeriodTotal ? invoice.total : perMonth,
     equivalentAmount: invoice.equivalentAmount
-      ? Math.round((invoice.equivalentAmount / (invoice.billingMonths || 1)) * 100) / 100
+      ? isPeriodTotal
+        ? invoice.equivalentAmount
+        : Math.round((invoice.equivalentAmount / (invoice.billingMonths || 1)) * 100) / 100
       : undefined,
     equivalentCurrency: invoice.equivalentCurrency,
     exchangeRate: invoice.exchangeRate,
     billingPlan: plan,
     billingMonths: months,
+    ...(isPeriodTotal ? { annualPeriodTotal: true } : {}),
     invoiceDate,
     dueDate,
     createdAt: new Date(),
@@ -172,8 +182,8 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
         .status(500)
         .json({ error: "PAYSTACK_SECRET_KEY is not configured on the server" });
     }
-    const { invoiceId, billingPlan = "monthly" } = req.body || {};
-    if (!PLAN_NAMES.has(billingPlan)) {
+    const { invoiceId, billingPlan: requestedBillingPlan } = req.body || {};
+    if (requestedBillingPlan !== undefined && !PLAN_NAMES.has(requestedBillingPlan)) {
       return res.status(400).json({
         error: `Invalid billingPlan. Use one of: ${Object.keys(BILLING_PLANS).join(", ")}`,
       });
@@ -192,6 +202,10 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
     if (invoice.status === "cancelled") {
       return res.status(409).json({ error: "Invoice is cancelled" });
     }
+    const billingPlan = requestedBillingPlan || invoice.billingPlan || "monthly";
+    if (invoice.annualPeriodTotal === true && billingPlan !== "annual") {
+      return res.status(400).json({ error: "This invoice covers one annual billing period; select the annual plan." });
+    }
 
     const ngnMonthlyTotal =
       invoice.currency === "NGN"
@@ -209,7 +223,9 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
 
     // Paystack charges NGN; use the stored NGN equivalent for USD invoices.
     const months = BILLING_PLANS[billingPlan].months;
-    const chargeTotal = planTotal(ngnMonthlyTotal, billingPlan);
+    const chargeTotal = invoice.annualPeriodTotal === true
+      ? ngnMonthlyTotal
+      : planTotal(ngnMonthlyTotal, billingPlan);
 
     const reference = `INV-${invoice.number}-${Date.now()
       .toString(36)

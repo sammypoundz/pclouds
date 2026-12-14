@@ -130,7 +130,7 @@ const isRecord = (value) =>
 router.get("/invoices", authenticateUser, async (req, res) => {
   const invoices = await getDb()
     .collection("invoices")
-    .find({ userId: req.user._id })
+    .find({ userId: req.user._id, supersededByInvoiceId: { $exists: false } })
     .sort({ invoiceDate: -1 })
     .toArray();
   res.json({ invoices });
@@ -340,23 +340,72 @@ router.get("/invoices/:id/pdf", authenticateUser, async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) {
     return res.status(400).json({ error: "Invalid invoice id" });
   }
+  const requestedCurrency = req.query.currency;
+  if (requestedCurrency !== undefined && !CURRENCIES.has(requestedCurrency)) {
+    return res.status(400).json({ error: "Currency must be USD or NGN." });
+  }
   const invoice = await getDb()
     .collection("invoices")
     .findOne({ _id: new ObjectId(req.params.id), userId: req.user._id });
   if (!invoice) {
     return res.status(404).json({ error: "Invoice not found" });
   }
+  const currency = requestedCurrency || invoice.currency;
   const transactions = await getDb()
     .collection("transactions")
     .find({ invoiceId: invoice._id })
     .sort({ createdAt: 1 })
     .toArray();
 
-  const pdf = buildInvoiceDocument(invoice, transactions, req.user);
+  const needsConversion = currency !== invoice.currency ||
+    (invoice.items || []).some((item) => (item.currency || invoice.currency) !== currency) ||
+    transactions.some((transaction) => (transaction.currency || invoice.currency) !== currency);
+  const hasRate = Number.isFinite(invoice.exchangeRate) && invoice.exchangeRate > 0;
+  const hasEquivalent = invoice.equivalentCurrency === currency &&
+    typeof invoice.equivalentAmount === "number" &&
+    Number.isFinite(invoice.equivalentAmount);
+  if (needsConversion && (!hasRate || (currency !== invoice.currency && !hasEquivalent))) {
+    return res.status(400).json({
+      error: `A stored exchange rate is required to display the entire invoice in ${currency}.`,
+    });
+  }
+  const convert = (amount, fromCurrency) => {
+    const converted = fromCurrency === currency
+      ? amount
+      : fromCurrency === "USD" && currency === "NGN"
+        ? amount * invoice.exchangeRate
+        : amount / invoice.exchangeRate;
+    return Math.round((converted + Number.EPSILON) * 100) / 100;
+  };
+  const documentInvoice = {
+    ...invoice,
+    currency,
+    items: (invoice.items || []).map((item) => ({
+      ...item,
+      amount: convert(item.amount, item.currency || invoice.currency),
+      currency,
+    })),
+    subTotal: convert(invoice.subTotal, invoice.currency),
+    vat: convert(invoice.vat, invoice.currency),
+    total: convert(invoice.total, invoice.currency),
+    ...(needsConversion
+      ? {
+          pdfCurrencyNote: `All invoice amounts shown in ${currency}. Cross-currency amounts converted at NGN ${invoice.exchangeRate} per USD.`,
+        }
+      : {}),
+    equivalentAmount: undefined,
+    equivalentCurrency: undefined,
+  };
+  const pdfTransactions = transactions.map((transaction) => ({
+    ...transaction,
+    amount: convert(transaction.amount, transaction.currency || invoice.currency),
+    currency,
+  }));
+  const pdf = buildInvoiceDocument(documentInvoice, pdfTransactions, req.user);
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader(
     "Content-Disposition",
-    `attachment; filename="invoice-${invoice.number}.pdf"`,
+    `attachment; filename="invoice-${invoice.number}-${currency}.pdf"`,
   );
   res.send(pdf);
 });
@@ -658,7 +707,10 @@ function buildInvoiceDocument(invoice, transactions, user) {
   );
   y -= 10;
 
-  if (invoice.equivalentAmount !== undefined && invoice.equivalentCurrency) {
+  if (invoice.pdfCurrencyNote) {
+    T(invoice.pdfCurrencyNote, left, 8.5, false, "0.35 0.35 0.35");
+    y -= 14;
+  } else if (invoice.equivalentAmount !== undefined && invoice.equivalentCurrency) {
     const rate = invoice.exchangeRate ? ` @ ${invoice.exchangeRate}` : "";
     T(
       `Equivalent: ${formatMoney(invoice.equivalentAmount, invoice.equivalentCurrency)}${rate}`,

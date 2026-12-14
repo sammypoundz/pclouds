@@ -38,7 +38,7 @@ export const SERVICE_VALIDATOR = {
     properties: {
       _id: { bsonType: "objectId" },
       userId: { bsonType: "objectId" },
-      type: { enum: ["domain", "hosting", "ssl"] },
+      type: { enum: ["domain", "hosting", "ssl", "external"] },
       name: { bsonType: "string", minLength: 1 },
       status: { enum: ["active", "pending", "suspended", "expired"] },
       price: {
@@ -120,6 +120,10 @@ async function ensureIndexes() {
   });
   await db.collection("clusters").createIndex({ ownerId: 1, updatedAt: -1 });
   await db.collection("clusterResources").createIndex({ clusterId: 1, createdAt: -1 });
+  await db.collection("clusterResources").createIndex(
+    { clusterId: 1, externalKey: 1 },
+    { unique: true, partialFilterExpression: { externalKey: { $type: "string" } } },
+  );
   await db.collection("invoices").createIndex({ clusterId: 1, userId: 1 });
   await db.collection("resourceTransfers").createIndex({ fromUserId: 1, createdAt: -1 });
   await db.collection("resourceTransfers").createIndex({ toUserId: 1, createdAt: -1 });
@@ -136,6 +140,13 @@ async function ensureIndexes() {
     .toArray();
   if (serviceCollection.length === 0) {
     await db.createCollection("services", {
+      validator: SERVICE_VALIDATOR,
+      validationLevel: "strict",
+      validationAction: "error",
+    });
+  } else {
+    await db.command({
+      collMod: "services",
       validator: SERVICE_VALIDATOR,
       validationLevel: "strict",
       validationAction: "error",
