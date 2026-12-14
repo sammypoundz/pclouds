@@ -683,7 +683,7 @@ function buildInvoiceDocument(invoice, transactions, user) {
   ensure(20);
   T("Balance", right - sumW + 6, 11, true, INK, y - 11);
   TR(
-    ` ${formatMoney(balance, invoice.currency)}`,
+    formatMoney(balance, invoice.currency),
     right - 6,
     11,
     true,
