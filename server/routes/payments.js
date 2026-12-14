@@ -230,6 +230,7 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
         email: req.user.email,
         amount: amountKobo,
         currency: "NGN",
+        channels: ["card"],
         reference,
         callback_url: process.env.FRONTEND_URL
           ? `${process.env.FRONTEND_URL.split(",")[0].trim()}/dashboard/invoices`
