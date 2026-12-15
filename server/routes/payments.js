@@ -51,6 +51,8 @@ async function createNextInvoice(invoice, plan) {
   const nextInvoice = {
     userId: invoice.userId,
     ...(invoice.clusterId ? { clusterId: invoice.clusterId } : {}),
+    ...(invoice.productOrderId ? { productOrderId: invoice.productOrderId } : {}),
+    ...(invoice.nonRecurring ? { nonRecurring: true } : {}),
     number: `${invoice.number}-R${Date.now().toString(36).toUpperCase()}`,
     status: "unpaid",
     currency: invoice.currency,
@@ -157,6 +159,22 @@ async function markInvoicePaid(invoice, reference) {
       },
     },
   );
+  if (invoice.productOrderId) {
+    await db.collection("productOrders").updateOne(
+      { _id: invoice.productOrderId, status: { $in: ["pending-payment", "payment-processing"] } },
+      {
+        $set: {
+          status: "awaiting-integration",
+          paymentStatus: "paid",
+          connectionStatus: "not-connected",
+          paidAt: new Date(),
+          paymentReference: reference,
+          updatedAt: new Date(),
+        },
+      },
+    );
+  }
+  if (invoice.nonRecurring === true) return null;
   // Recurring billing: create the next invoice for the chosen plan
   const plan = invoice.billingPlan || "monthly";
   if (PLAN_NAMES.has(plan)) {
@@ -170,6 +188,7 @@ async function markInvoicePaid(invoice, reference) {
 // Body: { invoiceId }
 // ---------------------------------------------------------------------------
 router.post("/payments/initialize", authenticateUser, async (req, res) => {
+  let claimedProductOrderId = null;
   try {
     if (!PAYSTACK_SECRET) {
       return res
@@ -220,6 +239,15 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       .toString(36)
       .toUpperCase()}`.replace(/\s+/g, "");
 
+    if (invoice.productOrderId) {
+      const claim = await getDb().collection("productOrders").updateOne(
+        { _id: invoice.productOrderId, status: "pending-payment" },
+        { $set: { status: "payment-processing", paymentStatus: "processing", updatedAt: new Date() } },
+      );
+      if (claim.modifiedCount !== 1) return res.status(409).json({ error: "Product order is no longer available for payment" });
+      claimedProductOrderId = invoice.productOrderId;
+    }
+
     const response = await fetch(`${PAYSTACK_API}/transaction/initialize`, {
       method: "POST",
       headers: {
@@ -245,6 +273,12 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
 
     const data = await response.json();
     if (!data.status) {
+      if (claimedProductOrderId) {
+        await getDb().collection("productOrders").updateOne(
+          { _id: claimedProductOrderId, status: "payment-processing" },
+          { $set: { status: "pending-payment", paymentStatus: "failed", updatedAt: new Date() } },
+        );
+      }
       console.error("Paystack initialize failed:", data.message);
       return res
         .status(502)
@@ -259,7 +293,6 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
         { _id: invoice._id },
         { $set: { billingPlan, billingMonths: months, updatedAt: new Date() } },
       );
-
     await recordTransaction({
       invoice: { ...invoice, total: chargeTotal, currency: "NGN" },
       paystack: { authorizationUrl: data.data.authorization_url },
@@ -357,6 +390,16 @@ router.get(
         if (invoiceDoc) {
           const nextInvoice = await markInvoicePaid(invoiceDoc, reference);
           if (nextInvoice) nextInvoiceNumber = nextInvoice.number;
+        }
+      } else if (transaction.invoiceId && status !== "pending") {
+        const invoiceDoc = transaction.invoiceNumber
+          ? await getDb().collection("invoices").findOne({ _id: transaction.invoiceId })
+          : null;
+        if (invoiceDoc?.productOrderId) {
+          await getDb().collection("productOrders").updateOne(
+            { _id: invoiceDoc.productOrderId, status: "payment-processing" },
+            { $set: { status: "pending-payment", paymentStatus: status, updatedAt: new Date() } },
+          );
         }
       }
 

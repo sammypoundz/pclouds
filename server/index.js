@@ -10,6 +10,7 @@ import { paymentsRouter } from "./routes/payments.js";
 import { supportRouter } from "./routes/support.js";
 import { clustersRouter } from "./routes/clusters.js";
 import { resourceTransfersRouter } from "./routes/resourceTransfers.js";
+import developersRouter from "./routes/developers.js";
 import { connectDb } from "./db.js";
 
 dotenv.config();
@@ -36,6 +37,7 @@ app.use(
     },
   }),
 );
+app.use("/api/developer/admin/catalog/import", express.json({ limit: "6mb" }));
 app.use(express.json());
 
 // ------------------------------------------------------------------
@@ -58,6 +60,7 @@ app.use(
 );
 app.use("/api", paymentsRouter);
 app.use("/api", supportRouter);
+app.use("/api", developersRouter);
 
 // Friendly 404 for unknown /api routes (JSON, not an HTML error page)
 app.use("/api", (_req, res) => {

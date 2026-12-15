@@ -125,6 +125,7 @@ async function ensureIndexes() {
     { unique: true, partialFilterExpression: { externalKey: { $type: "string" } } },
   );
   await db.collection("invoices").createIndex({ clusterId: 1, userId: 1 });
+  await db.collection("invoices").createIndex({ productOrderId: 1, invoiceDate: -1 });
   await db.collection("resourceTransfers").createIndex({ fromUserId: 1, createdAt: -1 });
   await db.collection("resourceTransfers").createIndex({ toUserId: 1, createdAt: -1 });
   await db.collection("resourceTransferChallenges").createIndex(
@@ -134,6 +135,44 @@ async function ensureIndexes() {
   await db.collection("resourceTransferChallenges").createIndex(
     { transferId: 1, createdAt: -1 },
   );
+  await db.collection("developerAccess").createIndex({ developerId: 1, clientId: 1 });
+  await db.collection("developerAccess").createIndex({ clientId: 1, status: 1 });
+  await db.collection("applications").createIndex({ ownerId: 1, updatedAt: -1 });
+  await db.collection("applicationEnvironmentVariables").createIndex(
+    { ownerId: 1, applicationId: 1, name: 1 },
+    { unique: true },
+  );
+  await db.collection("deployments").createIndex({ ownerId: 1, createdAt: -1 });
+  await db.collection("integrations").createIndex({ ownerId: 1, updatedAt: -1 });
+  await db.collection("apiKeys").createIndex({ ownerId: 1, createdAt: -1 });
+  await db.collection("apiKeys").createIndex({ tokenHash: 1 }, { unique: true, sparse: true });
+  await db.collection("developerCatalog").createIndex({ published: 1, sortOrder: 1, name: 1 });
+  await db.collection("developerCatalog").createIndex({ id: 1 }, { unique: true, sparse: true });
+  await db.collection("developerCatalog").createIndex({ slug: 1 }, { unique: true, sparse: true });
+  await db.collection("developerCatalog").createIndex({ nameLower: 1 }, { unique: true, sparse: true });
+  await db.collection("developerCatalog").createIndex({ category: 1, published: 1 });
+  await db.collection("developerCatalog").createIndex({ provider: 1, published: 1 });
+  await db.collection("developerCatalog").createIndex({
+    name: "text",
+    provider: "text",
+    category: "text",
+    description: "text",
+    shortDescription: "text",
+  });
+  await db.collection("developerCatalogBookmarks").createIndex(
+    { ownerId: 1, resourceId: 1 },
+    { unique: true },
+  );
+  await db.collection("developerCollections").createIndex({ ownerId: 1, name: 1 }, { unique: true });
+  await db.collection("developerResourceRecommendations").createIndex({ ownerId: 1, createdAt: -1 });
+  await db.collection("productOrders").createIndex({ reference: 1 }, { unique: true });
+  await db.collection("productOrders").createIndex({ activeKey: 1 }, { unique: true, sparse: true });
+  await db.collection("productOrders").createIndex({ developerId: 1, createdAt: -1 });
+  await db.collection("productOrders").createIndex({ clientId: 1, createdAt: -1 });
+  await db.collection("productOrders").createIndex({ invoiceId: 1 }, { unique: true, sparse: true });
+  await db.collection("productConnections").createIndex({ orderId: 1 }, { unique: true });
+  await db.collection("developerOAuthStates").createIndex({ stateHash: 1 }, { unique: true });
+  await db.collection("developerOAuthStates").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
   const serviceCollection = await db
     .listCollections({ name: "services" }, { nameOnly: true })

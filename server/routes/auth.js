@@ -38,7 +38,6 @@ const sign = (user) =>
   jwt.sign({ sub: user._id, email: user.email }, JWT_SECRET, {
     expiresIn: "7d",
   });
-
 class AuthRouteError extends Error {
   constructor(status, message) {
     super(message);

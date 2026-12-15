@@ -121,7 +121,7 @@ const drawRotatedText = ({ text, x, y, size, angle = 45, color = "1 1 1" }) => {
 
 const INVOICE_STATUSES = new Set(["unpaid", "paid", "cancelled"]);
 const CURRENCIES = new Set(["USD", "NGN"]);
-const VAT_RATE = 7.5;
+export const VAT_RATE = 7.5;
 
 const isRecord = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);

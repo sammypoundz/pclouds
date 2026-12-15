@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node --watch server/index.js",
     "start": "node server/index.js",
-    "check": "node --check server/index.js && node --check server/db.js && node --check server/routes/auth.js && node --check server/sendMail.js && node --check server/routes/api.js && node --check server/routes/maintenance.js && node --check server/routes/services.js && node --check server/routes/clusters.js && node --check server/routes/resourceTransfers.js && node --check server/transferSecurity.js && node --check server/clusterAccess.js && node --check server/routes/invoices.js && node --check server/routes/payments.js && node --check server/middleware/adminAuth.js",
+    "check": "node --check server/index.js && node --check server/db.js && node --check server/productIntegrations.js && node --check server/catalogCsv.js && node --check server/routes/auth.js && node --check server/sendMail.js && node --check server/routes/api.js && node --check server/routes/maintenance.js && node --check server/routes/services.js && node --check server/routes/clusters.js && node --check server/routes/resourceTransfers.js && node --check server/routes/developers.js && node --check server/transferSecurity.js && node --check server/clusterAccess.js && node --check server/routes/invoices.js && node --check server/routes/payments.js && node --check server/middleware/adminAuth.js",
     "test": "node --test"
   },
   "dependencies": {
