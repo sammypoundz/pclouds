@@ -45,6 +45,21 @@ export function csvCell(value) {
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
+export function catalogCsvValue(headers, values, aliases) {
+  const index = headers.findIndex((header) => aliases.includes(header));
+  return index < 0 ? "" : (values[index] || "").trim();
+}
+
+export function normalizeCatalogSlug(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 80)
+    .replace(/-+$/g, "");
+}
+
 export function normalizeCatalogPricingModel(value) {
   const raw = String(value || "").trim().toLowerCase();
   if (["fixed", "subscription", "usage-based", "per-unit", "per-server", "quote-based"].includes(raw)) return raw;

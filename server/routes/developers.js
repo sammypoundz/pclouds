@@ -6,7 +6,7 @@ import { authenticateUser } from "./auth.js";
 import { isClusterAdmin } from "../clusterAccess.js";
 import { VAT_RATE } from "./invoices.js";
 import { getProductAdapter } from "../productIntegrations.js";
-import { csvCell, normalizeCatalogPricingModel, parseCatalogCsv } from "../catalogCsv.js";
+import { catalogCsvValue, csvCell, normalizeCatalogPricingModel, normalizeCatalogSlug, parseCatalogCsv } from "../catalogCsv.js";
 
 const router = Router();
 const PERMISSIONS = [
@@ -751,15 +751,13 @@ router.post("/developer/admin/catalog/import", requireCatalogAdmin, async (req, 
   const parsedCsv = parseCatalogCsv(csv);
   if (parsedCsv.error) return res.status(400).json({ error: parsedCsv.error });
   const { headers, rows } = parsedCsv;
-  const valueAt = (values, aliases) => {
-    const column = headers.find((header) => aliases.includes(header));
-    return column === undefined ? "" : (values[column] || "").trim();
-  };
+  const valueAt = (values, aliases) => catalogCsvValue(headers, values, aliases);
   const prepared = [];
   const errors = [];
   for (const [index, values] of rows.entries()) {
     const name = valueAt(values, ["productname", "name"]);
-    const slug = valueAt(values, ["slug", "productslug"]);
+    const sourceSlug = valueAt(values, ["slug", "productslug"]);
+    const slug = normalizeCatalogSlug(sourceSlug);
     const provider = valueAt(values, ["provider", "providername"]);
     const category = valueAt(values, ["category"]);
     const description = valueAt(values, ["shortdescription", "description"]);
@@ -779,6 +777,7 @@ router.post("/developer/admin/catalog/import", requireCatalogAdmin, async (req, 
     if (pricingVerificationStatus === "verified" && !pricingVerifiedAt) pricingVerificationStatus = "needs-verification";
     const adminNotes = [
       valueAt(values, ["adminnotes"]),
+      sourceSlug && sourceSlug !== slug ? `Source slug: ${sourceSlug}` : "",
       sourcePricingModel ? `Source pricing model: ${sourcePricingModel}` : "",
       sourceBillingCycle ? `Source billing cycle: ${sourceBillingCycle}` : "",
       sourceVerificationStatus && !CATALOG_VERIFICATION_STATES.has(verificationRaw)
@@ -872,7 +871,7 @@ router.post("/developer/admin/catalog/import", requireCatalogAdmin, async (req, 
     };
     if (!name || !slug || !provider || !category || !description ||
         !/^[a-z0-9][a-z0-9-]{1,79}$/.test(slug)) {
-      errors.push({ row: index + 2, error: "Requires product name, slug, provider, category, short description, and a supported pricing model" });
+      errors.push({ row: index + 2, error: "Requires product name, a valid slug, provider, category, and short description" });
       continue;
     }
     const sanitized = catalogResourceFromBody(product);
