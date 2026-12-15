@@ -7,6 +7,7 @@ import maintenanceRouter from "./routes/maintenance.js";
 import { servicesRouter } from "./routes/services.js";
 import { invoicesRouter } from "./routes/invoices.js";
 import { paymentsRouter } from "./routes/payments.js";
+import { kobopointRouter } from "./routes/kobopoint.js";
 import { supportRouter } from "./routes/support.js";
 import { clustersRouter } from "./routes/clusters.js";
 import { resourceTransfersRouter } from "./routes/resourceTransfers.js";
@@ -39,6 +40,14 @@ app.use(
   }),
 );
 app.use("/api/developer/admin/catalog/import", express.json({ limit: "6mb" }));
+// Webhooks need the exact raw body for HMAC signature verification, so they
+// are parsed with express.raw() BEFORE the global express.json() below —
+// JSON-parsing first would consume the stream (req._body) and leave the
+// handlers with a parsed object instead of the raw bytes they must hash.
+// Mounting only the parser here (not the router) lets the routers further
+// down match their full "/payments/..." paths with the raw body intact.
+app.use("/api/payments/webhook", express.raw({ type: "*/*" }));
+app.use("/api/payments/kobopoint/webhook", express.raw({ type: "*/*" }));
 app.use(express.json());
 
 // ------------------------------------------------------------------
@@ -51,15 +60,8 @@ app.use("/api", servicesRouter);
 app.use("/api", clustersRouter);
 app.use("/api", resourceTransfersRouter);
 app.use("/api", invoicesRouter);
-// Paystack webhook needs the exact raw body for signature verification —
-// it MUST be mounted before the generic payments router below, which would
-// otherwise feed the webhook the JSON-parsed body.
-app.use(
-  "/api/payments/webhook",
-  express.raw({ type: "*/*" }),
-  paymentsRouter,
-);
 app.use("/api", paymentsRouter);
+app.use("/api", kobopointRouter);
 app.use("/api", supportRouter);
 app.use("/api", developersRouter);
 

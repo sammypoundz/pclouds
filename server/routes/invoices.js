@@ -136,6 +136,22 @@ router.get("/invoices", authenticateUser, async (req, res) => {
   res.json({ invoices });
 });
 
+// GET /api/invoices/:id — fetch a single invoice (owner only)
+router.get("/invoices/:id", authenticateUser, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid invoice id" });
+  }
+  const invoice = await getDb()
+    .collection("invoices")
+    .findOne({
+      _id: new ObjectId(req.params.id),
+      userId: req.user._id,
+      supersededByInvoiceId: { $exists: false },
+    });
+  if (!invoice) return res.status(404).json({ error: "Invoice not found" });
+  res.json({ invoice });
+});
+
 // POST /api/invoices — create an invoice (admin only)
 // Body: { userId, number, items:[{description, amount, currency?}], currency,
 //         invoiceDate, dueDate, status? , exchangeRate? }

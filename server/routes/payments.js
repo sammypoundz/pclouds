@@ -111,15 +111,19 @@ async function createNextInvoice(invoice, plan) {
   return nextInvoice;
 }
 
-// Helper — record (or update) a transaction document
+// Helper — record (or update) a transaction document.
+// `gateway` defaults to "paystack"; `gatewayData` is stored under a field named
+// after the gateway (e.g. `paystack` or `kobopoint`).
 async function recordTransaction({
   invoice,
-  paystack,
+  gateway = "paystack",
+  gatewayData,
   status,
   reference,
 }) {
   const db = getDb();
   const filter = { reference };
+  const gatewayField = gateway === "paystack" ? "paystack" : gateway;
   const doc = {
     reference,
     status,
@@ -128,11 +132,11 @@ async function recordTransaction({
     invoiceId: invoice._id,
     invoiceNumber: invoice.number,
     userId: invoice.userId,
-    gateway: "paystack",
-    paystack,
+    gateway,
     updatedAt: new Date(),
   };
-  if (status === "success" && !paystack?.paidAt) doc.paidAt = new Date();
+  if (gatewayData) doc[gatewayField] = gatewayData;
+  if (status === "success" && !doc.paidAt) doc.paidAt = new Date();
   await db
     .collection("transactions")
     .updateOne(
@@ -144,21 +148,26 @@ async function recordTransaction({
 
 // Mark invoice paid once a payment succeeds and schedule the next one.
 // Returns the newly created next invoice (if any).
-async function markInvoicePaid(invoice, reference) {
+async function markInvoicePaid(invoice, reference, paidVia = "paystack") {
   const db = getDb();
   const invoiceId = invoice._id;
-  await db.collection("invoices").updateOne(
-    { _id: invoiceId },
+  // Atomic claim: only the first successful payment (across gateways and
+  // duplicate webhooks) transitions the invoice to paid. A concurrent or
+  // repeat call matches nothing and must not spawn a second follow-up
+  // invoice or re-fulfil a product order.
+  const claimed = await db.collection("invoices").updateOne(
+    { _id: invoiceId, status: { $ne: "paid" } },
     {
       $set: {
         status: "paid",
         paidAt: new Date(),
-        paidVia: "paystack",
+        paidVia,
         paymentReference: reference,
         updatedAt: new Date(),
       },
     },
   );
+  if (claimed.matchedCount !== 1) return null;
   if (invoice.productOrderId) {
     const productOrder = await db.collection("productOrders").findOne(
       { _id: invoice.productOrderId },
@@ -301,7 +310,7 @@ router.post("/payments/initialize", authenticateUser, async (req, res) => {
       );
     await recordTransaction({
       invoice: { ...invoice, total: chargeTotal, currency: "NGN" },
-      paystack: { authorizationUrl: data.data.authorization_url },
+      gatewayData: { authorizationUrl: data.data.authorization_url },
       status: "pending",
       reference,
     });
@@ -382,7 +391,7 @@ router.get(
           number: transaction.invoiceNumber,
           userId: transaction.userId,
         },
-        paystack,
+        gatewayData: paystack,
         status,
         reference,
       });
@@ -463,7 +472,7 @@ router.post("/payments/webhook", async (req, res) => {
         number: transaction.invoiceNumber,
         userId: transaction.userId,
       },
-      paystack: {
+      gatewayData: {
         gatewayResponse: event.data.gateway_response,
         channel: event.data.channel,
         paidAt: event.data.paid_at ? new Date(event.data.paid_at) : undefined,
@@ -498,4 +507,4 @@ router.get("/payments/transactions", authenticateUser, async (req, res) => {
   res.json({ transactions });
 });
 
-export { router as paymentsRouter };
+export { router as paymentsRouter, recordTransaction, markInvoicePaid };
