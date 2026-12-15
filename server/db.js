@@ -158,6 +158,8 @@ async function ensureIndexes() {
   );
   await db.collection("developerCollections").createIndex({ ownerId: 1, name: 1 }, { unique: true });
   await db.collection("developerResourceRecommendations").createIndex({ ownerId: 1, createdAt: -1 });
+  await db.collection("productQuoteRequests").createIndex({ developerId: 1, createdAt: -1 });
+  await db.collection("productQuoteRequests").createIndex({ status: 1, createdAt: -1 });
   await db.collection("productOrders").createIndex({ reference: 1 }, { unique: true });
   await db.collection("productOrders").createIndex({ activeKey: 1 }, { unique: true, sparse: true });
   await db.collection("productOrders").createIndex({ developerId: 1, createdAt: -1 });

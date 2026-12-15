@@ -6,6 +6,7 @@ import { authenticateUser } from "./auth.js";
 import { isClusterAdmin } from "../clusterAccess.js";
 import { VAT_RATE } from "./invoices.js";
 import { getProductAdapter } from "../productIntegrations.js";
+import { convertUsdToNgn, getUsdNgnRate } from "../exchangeRates.js";
 import { catalogCsvValue, csvCell, normalizeCatalogPricingModel, normalizeCatalogSlug, parseCatalogCsv } from "../catalogCsv.js";
 
 const router = Router();
@@ -1137,6 +1138,47 @@ router.post("/developer/catalog/recommendations", async (req, res) => {
   res.status(201).json({ recommendationId: String(result.insertedId), status: "pending" });
 });
 
+router.post("/developer/catalog/:resourceId/quote-requests", async (req, res) => {
+  const { message } = req.body || {};
+  if (message !== undefined && (typeof message !== "string" || message.trim().length > 1000)) {
+    return res.status(400).json({ error: "Quote request message must be under 1000 characters" });
+  }
+  const db = getDb();
+  const product = await db.collection("developerCatalog").findOne({
+    $or: [{ id: req.params.resourceId }, { slug: req.params.resourceId }],
+    published: true,
+    archivedAt: { $exists: false },
+  }, { projection: { id: 1, name: 1, provider: 1 } });
+  if (!product) return res.status(404).json({ error: "Published product not found" });
+  const now = new Date();
+  const result = await db.collection("productQuoteRequests").insertOne({
+    developerId: req.user._id,
+    productId: product.id,
+    productName: product.name,
+    provider: product.provider,
+    message: message?.trim() || "",
+    status: "pending",
+    createdAt: now,
+    updatedAt: now,
+  });
+  res.status(201).json({ quoteRequestId: String(result.insertedId), status: "pending" });
+});
+
+router.get("/developer/admin/product-quote-requests", requireCatalogAdmin, async (req, res) => {
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number.parseInt(req.query.pageSize, 10) || 50));
+  const requests = await getDb().collection("productQuoteRequests").aggregate([
+    { $sort: { createdAt: -1 } },
+    { $skip: (page - 1) * pageSize },
+    { $limit: pageSize },
+    { $lookup: { from: "users", localField: "developerId", foreignField: "_id", as: "requester" } },
+    { $unwind: { path: "$requester", preserveNullAndEmptyArrays: true } },
+    { $addFields: { developerName: "$requester.name", developerEmail: "$requester.email" } },
+    { $project: { requester: 0 } },
+  ]).toArray();
+  res.json({ requests, page, pageSize });
+});
+
 const PLAN_MONTHS = { monthly: 1, quarterly: 3, biannual: 6, annual: 12, "one-time": 0 };
 const TERMINAL_ORDER_STATUSES = new Set(["cancelled", "refunded", "expired"]);
 
@@ -1197,7 +1239,7 @@ router.post("/developer/resource-orders", async (req, res) => {
     return res.status(409).json({ error: "Selected pricing plan is incomplete or invalid" });
   }
   if (plan.currency !== "NGN" && plan.amount > 0) {
-    return res.status(409).json({ error: "PClouds checkout currently supports NGN pricing only; no live currency conversion is configured for this order" });
+    if (plan.currency !== "USD") return res.status(409).json({ error: "Selected pricing currency is not supported" });
   }
 
   const [client, cluster] = await Promise.all([
@@ -1236,11 +1278,24 @@ router.post("/developer/resource-orders", async (req, res) => {
   ].join(":")).digest("hex");
   const months = PLAN_MONTHS[plan.billingCycle];
   if (months === undefined) return res.status(400).json({ error: "Unsupported billing cycle" });
+  let chargeAmount = plan.amount;
+  let chargeCurrency = plan.currency;
+  let exchangeRateSnapshot;
+  if (plan.currency === "USD" && plan.amount > 0) {
+    try {
+      exchangeRateSnapshot = await getUsdNgnRate();
+      chargeAmount = convertUsdToNgn(plan.amount, exchangeRateSnapshot.rate);
+      chargeCurrency = "NGN";
+    } catch (error) {
+      console.error("Product order FX conversion unavailable:", error.message);
+      return res.status(503).json({ error: "Live USD/NGN conversion is unavailable. No order or invoice was created." });
+    }
+  }
   const orderId = new ObjectId();
   let invoice = null;
   const orderStatus = plan.amount === 0 ? "awaiting-integration" : "pending-payment";
   if (plan.amount > 0) {
-    const subTotal = Math.round(plan.amount * 100) / 100;
+    const subTotal = Math.round(chargeAmount * 100) / 100;
     const vat = Math.round(subTotal * VAT_RATE) / 100;
     const invoiceId = new ObjectId();
     const invoiceNumber = `INV-${reference}`;
@@ -1250,12 +1305,21 @@ router.post("/developer/resource-orders", async (req, res) => {
       clusterId: clusterObjectId,
       number: invoiceNumber,
       status: "unpaid",
-      currency: plan.currency,
-      items: [{ description: `${product.name} - ${plan.name}`, amount: subTotal, currency: plan.currency }],
+      currency: chargeCurrency,
+      items: [{ description: `${product.name} - ${plan.name}`, amount: subTotal, currency: chargeCurrency }],
       subTotal,
       vatRate: VAT_RATE,
       vat,
       total: Math.round((subTotal + vat) * 100) / 100,
+      ...(exchangeRateSnapshot ? {
+        sourceAmount: plan.amount,
+        sourceCurrency: plan.currency,
+        equivalentAmount: Math.round(((subTotal + vat) / exchangeRateSnapshot.rate) * 100) / 100,
+        equivalentCurrency: "USD",
+        exchangeRate: exchangeRateSnapshot.rate,
+        exchangeRateSource: exchangeRateSnapshot.source,
+        exchangeRateAsOf: new Date(exchangeRateSnapshot.asOf),
+      } : {}),
       billingPlan: plan.billingCycle === "one-time" ? undefined : plan.billingCycle,
       billingMonths: months || 1,
       annualPeriodTotal: months > 1,
@@ -1276,16 +1340,36 @@ router.post("/developer/resource-orders", async (req, res) => {
     clientName: client.name || "PClouds customer",
     productId: product.id,
     productSnapshot: { name: product.name, provider: product.provider, integrationMode: product.integrationMode },
-    pricingPlan: { id: plan.id || plan.name, name: plan.name, amount: plan.amount, currency: plan.currency, billingCycle: plan.billingCycle },
-    amount: plan.amount,
-    currency: plan.currency,
+    pricingPlan: {
+      id: plan.id || plan.name,
+      name: plan.name,
+      amount: chargeAmount,
+      currency: chargeCurrency,
+      billingCycle: plan.billingCycle,
+      ...(exchangeRateSnapshot ? {
+        sourceAmount: plan.amount,
+        sourceCurrency: plan.currency,
+        exchangeRate: exchangeRateSnapshot.rate,
+        exchangeRateSource: exchangeRateSnapshot.source,
+        exchangeRateAsOf: exchangeRateSnapshot.asOf,
+      } : {}),
+    },
+    amount: chargeAmount,
+    currency: chargeCurrency,
+    ...(exchangeRateSnapshot ? {
+      sourceAmount: plan.amount,
+      sourceCurrency: plan.currency,
+      exchangeRate: exchangeRateSnapshot.rate,
+      exchangeRateSource: exchangeRateSnapshot.source,
+      exchangeRateAsOf: exchangeRateSnapshot.asOf,
+    } : {}),
     ...(invoice ? { invoiceId: invoice._id } : {}),
     ...(serviceId ? { serviceId: new ObjectId(serviceId) } : {}),
     ...(applicationId ? { applicationId: new ObjectId(applicationId) } : {}),
     clusterId: clusterObjectId,
     clusterName: cluster.name,
     paymentStatus: plan.amount === 0 ? "not-required" : "pending",
-    connectionStatus: "not-connected",
+    connectionStatus: product.integrationMode === "manual" ? "manual-fulfillment-pending" : "not-connected",
     status: orderStatus,
     createdAt: now,
     updatedAt: now,
@@ -1402,6 +1486,48 @@ router.get("/developer/admin/product-orders", requireCatalogAdmin, async (req, r
   res.json({ orders: orders.map((order) => publicProductOrder(order, true)), page, pageSize });
 });
 
+router.post("/developer/admin/product-orders/:orderId/fulfill", requireCatalogAdmin, async (req, res) => {
+  if (!ObjectId.isValid(req.params.orderId)) return res.status(400).json({ error: "Invalid order ID" });
+  const { note } = req.body || {};
+  if (note !== undefined && (typeof note !== "string" || note.trim().length > 1000)) {
+    return res.status(400).json({ error: "Fulfillment note must be under 1000 characters" });
+  }
+  const db = getDb();
+  const orderId = new ObjectId(req.params.orderId);
+  const order = await db.collection("productOrders").findOne({
+    _id: orderId,
+    status: "awaiting-integration",
+    paymentStatus: "paid",
+    "productSnapshot.integrationMode": "manual",
+  });
+  if (!order) return res.status(409).json({ error: "Only paid manual-fulfillment orders can be marked fulfilled" });
+  const now = new Date();
+  const session = getMongoClient().startSession();
+  let fulfilled = false;
+  try {
+    await session.withTransaction(async () => {
+      const updated = await db.collection("productOrders").updateOne(
+        { _id: orderId, status: "awaiting-integration", paymentStatus: "paid", "productSnapshot.integrationMode": "manual" },
+        { $set: { status: "manual-fulfilled", connectionStatus: "manual-fulfilled", fulfilledAt: now, fulfilledBy: req.user._id, ...(note?.trim() ? { fulfillmentNote: note.trim() } : {}), updatedAt: now } },
+        { session },
+      );
+      if (updated.modifiedCount !== 1) return;
+      fulfilled = true;
+      await db.collection("clusterAuditLogs").insertOne({
+        clusterId: order.clusterId,
+        actorId: req.user._id,
+        action: "product.manual_fulfilled",
+        changes: { orderId, reference: order.reference },
+        createdAt: now,
+      }, { session });
+    });
+  } finally {
+    await session.endSession();
+  }
+  if (!fulfilled) return res.status(409).json({ error: "Order status changed while recording manual fulfillment" });
+  res.json({ ok: true, status: "manual-fulfilled" });
+});
+
 const connectProductOrderHandler = async (req, res) => {
   if (!ObjectId.isValid(req.params.orderId)) return res.status(400).json({ error: "Invalid order ID" });
   const intToken = req.body?.intToken;
@@ -1467,9 +1593,22 @@ const connectProductOrderHandler = async (req, res) => {
     ...(order.serviceId ? { serviceId: order.serviceId } : {}),
     ...(order.applicationId ? { applicationId: order.applicationId } : {}),
     pricingPlan: order.pricingPlan,
-    price: { amount: order.amount, currency: order.currency, billingCycle: order.pricingPlan.billingCycle },
-    monthlyCostUSD: order.currency === "USD" && PLAN_MONTHS[order.pricingPlan.billingCycle] > 0
-      ? order.amount / PLAN_MONTHS[order.pricingPlan.billingCycle]
+    price: {
+      amount: order.amount,
+      currency: order.currency,
+      billingCycle: order.pricingPlan.billingCycle,
+      ...(order.sourceAmount !== undefined ? {
+        sourceAmount: order.sourceAmount,
+        sourceCurrency: order.sourceCurrency,
+        exchangeRate: order.exchangeRate,
+        exchangeRateSource: order.exchangeRateSource,
+        exchangeRateAsOf: new Date(order.exchangeRateAsOf),
+      } : {}),
+    },
+    monthlyCostUSD: order.sourceCurrency === "USD" && PLAN_MONTHS[order.pricingPlan.billingCycle] > 0
+      ? order.sourceAmount / PLAN_MONTHS[order.pricingPlan.billingCycle]
+      : order.currency === "USD" && PLAN_MONTHS[order.pricingPlan.billingCycle] > 0
+        ? order.amount / PLAN_MONTHS[order.pricingPlan.billingCycle]
       : 0,
     connectedAt: now,
     assignedBy: req.user._id,

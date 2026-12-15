@@ -160,13 +160,19 @@ async function markInvoicePaid(invoice, reference) {
     },
   );
   if (invoice.productOrderId) {
+    const productOrder = await db.collection("productOrders").findOne(
+      { _id: invoice.productOrderId },
+      { projection: { productSnapshot: 1 } },
+    );
     await db.collection("productOrders").updateOne(
       { _id: invoice.productOrderId, status: { $in: ["pending-payment", "payment-processing"] } },
       {
         $set: {
           status: "awaiting-integration",
           paymentStatus: "paid",
-          connectionStatus: "not-connected",
+          connectionStatus: productOrder?.productSnapshot?.integrationMode === "manual"
+            ? "manual-fulfillment-pending"
+            : "not-connected",
           paidAt: new Date(),
           paymentReference: reference,
           updatedAt: new Date(),

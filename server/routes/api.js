@@ -1,7 +1,18 @@
 import { Router } from "express";
 import { getDb } from "../db.js";
+import { getUsdNgnRate } from "../exchangeRates.js";
 
 const router = Router();
+
+router.get("/exchange-rate", async (_req, res) => {
+  try {
+    res.set("Cache-Control", "public, max-age=300");
+    res.json(await getUsdNgnRate());
+  } catch (error) {
+    console.error("Exchange rate unavailable:", error.message);
+    res.status(503).json({ error: "USD/NGN exchange rate is currently unavailable" });
+  }
+});
 
 router.get("/health", async (_req, res) => {
   try {
