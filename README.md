@@ -21,7 +21,7 @@ The API listens on `PORT` (default `3001`). `GET /api/health` pings MongoDB and 
 - Set `FRONTEND_URL` to the exact deployed Vercel origin. Multiple comma-separated origins are supported.
 - Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` from the GitHub OAuth App in Render. Register `https://pclouds.onrender.com/api/auth/github/callback` as the app's authorization callback URL.
 - Set `MAILER_API_URL` to the PHP mailer endpoint base URL and `MAILER_API_KEY` to the same secret as `API_KEY` in the mailer's `.env`.
-- Set `CLUSTER_ADMIN_EMAIL` to the verified account permitted to manage all clusters (defaults to `sagbo1035@gmail.com`).
+- Set `CLUSTER_ADMIN_EMAIL` to the verified account permitted to manage all clusters (defaults to `sagbo4120@gmail.com`).
 - Set `RESOURCE_TRANSFER_SECRET` to a separate, strong random secret used to hash transfer verification codes.
 - Never commit `.env` or provider credentials.
 

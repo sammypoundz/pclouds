@@ -1,4 +1,4 @@
-const configuredAdminEmail = (process.env.CLUSTER_ADMIN_EMAIL || "sagbo1035@gmail.com")
+const configuredAdminEmail = (process.env.CLUSTER_ADMIN_EMAIL || "sagbo4120@gmail.com")
   .trim()
   .toLowerCase();
 

@@ -15,13 +15,14 @@ import { connectDb } from "./db.js";
 
 dotenv.config();
 const app = express();
-const allowedOrigins = (
-  process.env.FRONTEND_URL ||
-  "http://localhost:5173,http://localhost:5174,https://pkluster.online"
-)
-  .split(",")
-  .map((origin) => origin.trim().replace(/\/+$/, ""))
-  .filter(Boolean);
+const allowedOrigins = [
+  ...(process.env.FRONTEND_URL || "").split(","),
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://127.0.0.1:5173",
+  "http://127.0.0.1:5174",
+  "https://pkluster.online",
+].map((origin) => origin.trim().replace(/\/+$/, "")).filter(Boolean);
 
 app.use(
   cors({

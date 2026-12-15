@@ -152,13 +152,6 @@ async function ensureIndexes() {
   await db.collection("developerCatalog").createIndex({ nameLower: 1 }, { unique: true, sparse: true });
   await db.collection("developerCatalog").createIndex({ category: 1, published: 1 });
   await db.collection("developerCatalog").createIndex({ provider: 1, published: 1 });
-  await db.collection("developerCatalog").createIndex({
-    name: "text",
-    provider: "text",
-    category: "text",
-    description: "text",
-    shortDescription: "text",
-  });
   await db.collection("developerCatalogBookmarks").createIndex(
     { ownerId: 1, resourceId: 1 },
     { unique: true },

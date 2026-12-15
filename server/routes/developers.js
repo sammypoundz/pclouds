@@ -931,7 +931,11 @@ const catalogFilter = (query) => {
   if (query.availability) filter.status = query.availability;
   if (query.featured === "true") filter.featured = true;
   if (["free", "paid", "freemium"].includes(query.commercialStatus)) filter.monetizationStatus = query.commercialStatus;
-  if (query.q) filter.$text = { $search: String(query.q).slice(0, 100) };
+  if (query.q) {
+    const search = new RegExp(String(query.q).slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    filter.$or = ["name", "provider", "category", "description", "shortDescription"]
+      .map((field) => ({ [field]: search }));
+  }
   return filter;
 };
 
