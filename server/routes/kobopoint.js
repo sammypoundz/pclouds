@@ -6,10 +6,13 @@
 //      virtual account (PalmPay, bank code 100033) for the invoice amount (NGN).
 //   3. Frontend displays the bank details so the customer can transfer.
 //   4. KoboPoint POSTs to /api/payments/kobopoint/webhook when funds arrive.
-//   5. Webhook verifies the HMAC-SHA256 signature, dedupes, matches the order by
-//      account number + amount, and marks the invoice paid.
+//   5. Webhook verifies the HMAC signature, dedupes, matches the order by
+//      account number / virtual account id / account name + amount, and marks
+//      the invoice paid. The verify endpoint also reconciles against
+//      KoboPoint's transaction list as a safety net if a webhook is missed.
 import { Router } from "express";
 import { ObjectId } from "mongodb";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { getDb } from "../db.js";
 import { authenticateUser } from "./auth.js";
 import { recordTransaction, markInvoicePaid } from "./payments.js";
@@ -67,6 +70,220 @@ function getKoboPointNgnCharge(invoice, billingPlan) {
   return Number.isFinite(roundedCharge) && roundedCharge > 0
     ? roundedCharge
     : null;
+}
+
+// ---------------------------------------------------------------------------
+// Provider payload helpers. The actual KoboPoint payloads differ from the
+// integration guide's examples in places (snake_case fields, string amounts,
+// no customer.account_number — credits carry virtual_account_id and
+// metadata.virtual_account_name instead), so every lookup accepts all known
+// variants instead of trusting one documented shape.
+// ---------------------------------------------------------------------------
+const toCents = (v) => Math.round(Number(v) * 100);
+
+function timingSafeStringEq(a, b) {
+  const ab = Buffer.from(String(a), "utf8");
+  const bb = Buffer.from(String(b), "utf8");
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+function verifyKoboSignature(raw, signature) {
+  if (!KOBOPOINT_SECRET || signature == null) return false;
+  const provided = String(
+    Array.isArray(signature) ? signature[0] : signature,
+  ).trim();
+  const bare = provided.replace(/^(sha256|sha512)=/i, "");
+  if (!bare) return false;
+  for (const algo of ["sha256", "sha512"]) {
+    const hex = createHmac(algo, KOBOPOINT_SECRET).update(raw).digest("hex");
+    if (timingSafeStringEq(bare.toLowerCase(), hex)) return true;
+    const b64 = createHmac(algo, KOBOPOINT_SECRET).update(raw).digest("base64");
+    if (timingSafeStringEq(bare, b64)) return true;
+  }
+  return false;
+}
+
+const koboAmount = (d) => d?.amount ?? d?.gross_amount ?? d?.total_amount;
+const koboReference = (d) =>
+  d?.reference || d?.transaction_id || d?.transaction_ref || null;
+function koboAccountNumber(d) {
+  return (
+    d?.customer?.account_number ||
+    d?.recipient_account_number ||
+    d?.account_number ||
+    d?.virtual_account?.account_number ||
+    d?.metadata?.account_number ||
+    null
+  );
+}
+function koboVirtualAccountId(d) {
+  return d?.virtual_account_id ?? d?.virtualAccountId ?? null;
+}
+function koboAccountName(d) {
+  return (
+    d?.metadata?.virtual_account_name ||
+    d?.virtual_account_name ||
+    d?.recipient_account_name ||
+    d?.account_name ||
+    d?.customer?.account_name ||
+    null
+  );
+}
+function isKoboSuccess(d, envelopeStatus) {
+  if (!d || typeof d !== "object") return false;
+  if (d.is_refunded === 1 || d.is_refunded === true) return false;
+  if (
+    typeof d.refund_status === "string" &&
+    d.refund_status !== "not_refunded"
+  ) {
+    return false;
+  }
+  if (d.type && d.type !== "credit") return false;
+  if (d.status !== undefined) {
+    return d.status === "success" || d.status === true;
+  }
+  return envelopeStatus === true || envelopeStatus === "success";
+}
+
+function koboRowMatchesTransaction(d, transaction) {
+  const acct = koboAccountNumber(d);
+  if (
+    acct &&
+    transaction.kobopoint?.accountNumber &&
+    String(acct) === String(transaction.kobopoint.accountNumber)
+  ) {
+    return true;
+  }
+  const vaId = koboVirtualAccountId(d);
+  if (
+    vaId != null &&
+    transaction.kobopoint?.virtualAccountId != null &&
+    String(vaId) === String(transaction.kobopoint.virtualAccountId)
+  ) {
+    return true;
+  }
+  const name = koboAccountName(d);
+  if (
+    name &&
+    transaction.kobopoint?.accountName &&
+    name === transaction.kobopoint.accountName
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function findPendingKoboTransaction(d) {
+  const conds = [];
+  const acct = koboAccountNumber(d);
+  if (acct) conds.push({ "kobopoint.accountNumber": String(acct) });
+  const vaId = koboVirtualAccountId(d);
+  if (vaId != null) {
+    conds.push({ "kobopoint.virtualAccountId": { $in: [vaId, String(vaId)] } });
+  }
+  const name = koboAccountName(d);
+  if (name) conds.push({ "kobopoint.accountName": name });
+  if (!conds.length) return null;
+  return getDb()
+    .collection("transactions")
+    .findOne(
+      { gateway: "kobopoint", status: "pending", $or: conds },
+      { sort: { createdAt: -1 } },
+    );
+}
+
+async function settleKoboTransaction(transaction, d) {
+  const ref = koboReference(d);
+  if (ref) {
+    const already = await getDb()
+      .collection("transactions")
+      .findOne({ "kobopoint.koboReference": String(ref) });
+    if (already) return { settled: false, reason: "duplicate" };
+  }
+  const amount = koboAmount(d);
+  if (
+    !Number.isFinite(Number(amount)) ||
+    toCents(amount) !== toCents(transaction.amount)
+  ) {
+    console.error(
+      "KoboPoint amount mismatch: provider",
+      amount,
+      "expected",
+      transaction.amount,
+      "reference",
+      transaction.reference,
+    );
+    return { settled: false, reason: "amount-mismatch" };
+  }
+
+  await recordTransaction({
+    invoice: {
+      _id: transaction.invoiceId,
+      total: transaction.amount,
+      currency: transaction.currency,
+      number: transaction.invoiceNumber,
+      userId: transaction.userId,
+    },
+    gateway: "kobopoint",
+    gatewayData: {
+      reservedAccountId: transaction.kobopoint?.reservedAccountId ?? null,
+      virtualAccountId:
+        koboVirtualAccountId(d) ?? transaction.kobopoint?.virtualAccountId ?? null,
+      accountNumber: koboAccountNumber(d) || transaction.kobopoint?.accountNumber,
+      accountName: koboAccountName(d) || transaction.kobopoint?.accountName,
+      bankName: transaction.kobopoint?.bankName,
+      bankCode: transaction.kobopoint?.bankCode,
+      koboReference: ref ? String(ref) : null,
+      transactionId: d.transaction_id || d.transaction_ref || null,
+      amount,
+      fee: d.fee ?? d.total_fee,
+      netAmount: d.net_amount,
+      reference: d.reference,
+      senderName:
+        d.metadata?.sender_name || d.customer?.sender_name || d.sender_name,
+      senderAccount:
+        d.metadata?.sender_account || d.customer?.sender_account,
+      senderBank: d.metadata?.sender_bank || d.customer?.sender_bank,
+      narration: d.metadata?.narration || d.narration || d.description,
+    },
+    status: "success",
+    reference: transaction.reference,
+  });
+
+  let nextInvoice = null;
+  if (transaction.invoiceId) {
+    const invoiceDoc = await getDb()
+      .collection("invoices")
+      .findOne({ _id: transaction.invoiceId });
+    // Skip if already paid via another gateway/attempt — the payment is
+    // still recorded above, but marking paid again would spawn a second
+    // follow-up invoice. markInvoicePaid also guards atomically.
+    if (invoiceDoc && invoiceDoc.status !== "paid") {
+      nextInvoice = await markInvoicePaid(
+        invoiceDoc,
+        transaction.reference,
+        "kobopoint",
+      );
+    }
+  }
+  return { settled: true, nextInvoice };
+}
+
+async function fetchKoboTransactions() {
+  const res = await fetch(`${KOBOPOINT_API}/v1/transactions`, {
+    headers: kobopointHeaders(),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`KoboPoint transactions HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+  const data = JSON.parse(text);
+  const rows = Array.isArray(data?.data)
+    ? data.data
+    : Array.isArray(data)
+      ? data
+      : data?.data?.data;
+  return Array.isArray(rows) ? rows : [];
 }
 
 // ---------------------------------------------------------------------------
@@ -225,11 +442,24 @@ router.post("/payments/kobopoint/initialize", authenticateUser, async (req, res)
         { _id: invoice._id },
         { $set: { billingPlan, billingMonths: months, updatedAt: new Date() } },
       );
+    // The VA id arrives under different keys depending on the response
+    // shape (guide: Reserved_Account_Id; transactions: virtual_account_id).
+    const virtualAccountId =
+      bankAccount.virtual_account_id ??
+      bankAccount.virtualAccountId ??
+      bankAccount.Reserved_Account_Id ??
+      bankAccount.reserved_account_id ??
+      bankAccount.id ??
+      null;
     await recordTransaction({
       invoice: { ...invoice, total: chargeTotal, currency: "NGN" },
       gateway: "kobopoint",
       gatewayData: {
-        reservedAccountId: bankAccount.Reserved_Account_Id,
+        reservedAccountId:
+          bankAccount.Reserved_Account_Id ??
+          bankAccount.reserved_account_id ??
+          virtualAccountId,
+        virtualAccountId,
         accountNumber: bankAccount.accountNumber,
         accountName: bankAccount.accountName,
         bankName: bankAccount.bankName,
@@ -255,7 +485,11 @@ router.post("/payments/kobopoint/initialize", authenticateUser, async (req, res)
       bankName: bankAccount.bankName,
       accountNumber: bankAccount.accountNumber,
       accountName: bankAccount.accountName,
-      reservedAccountId: bankAccount.Reserved_Account_Id,
+      reservedAccountId:
+        bankAccount.Reserved_Account_Id ??
+        bankAccount.reserved_account_id ??
+        virtualAccountId,
+      virtualAccountId,
       billingPlan,
       months,
     });
@@ -279,6 +513,38 @@ router.get(
       if (!transaction) {
         return res.status(404).json({ error: "Transaction not found" });
       }
+      if (transaction.status !== "pending") {
+        return res.json({ status: transaction.status, transaction });
+      }
+      // Reconcile against KoboPoint itself: if a webhook was missed or
+      // mis-shaped, a credited payment still shows in their transactions
+      // list, so polling from the checkout can settle it here.
+      try {
+        if (KOBOPOINT_SECRET && KOBOPOINT_API_KEY && KOBOPOINT_BUSINESS_ID) {
+          const rows = await fetchKoboTransactions();
+          for (const row of rows) {
+            if (!isKoboSuccess(row) || !koboRowMatchesTransaction(row, transaction)) {
+              continue;
+            }
+            const { settled, nextInvoice } = await settleKoboTransaction(
+              transaction,
+              row,
+            );
+            if (settled) {
+              const updated = await getDb()
+                .collection("transactions")
+                .findOne({ _id: transaction._id });
+              return res.json({
+                status: "success",
+                transaction: updated,
+                nextInvoiceNumber: nextInvoice?.number || null,
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.error("KoboPoint reconcile on verify failed:", err.message);
+      }
       res.json({ status: transaction.status, transaction });
     } catch (err) {
       console.error("payments/kobopoint/verify error:", err);
@@ -294,7 +560,6 @@ router.get(
 // ---------------------------------------------------------------------------
 router.post("/payments/kobopoint/webhook", async (req, res) => {
   try {
-    const crypto = await import("node:crypto");
     const signature = req.headers["x-kobopoint-signature"];
     // index.js mounts this route with express.raw() so req.body is the exact
     // bytes KoboPoint signed. Fall back defensively so a mis-mounted parser
@@ -309,100 +574,50 @@ router.post("/payments/kobopoint/webhook", async (req, res) => {
         );
 
     if (!KOBOPOINT_SECRET) return res.status(500).end();
-    const expected = crypto
-      .createHmac("sha256", KOBOPOINT_SECRET)
-      .update(raw)
-      .digest("hex");
-    const sigBuf = Buffer.from(
-      String(signature ?? "").trim().toLowerCase(),
-      "utf8",
-    );
-    const expBuf = Buffer.from(expected, "utf8");
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    if (!verifyKoboSignature(raw, signature)) {
+      const provided = String(
+        Array.isArray(signature) ? signature[0] ?? "" : signature ?? "",
+      );
+      console.error(
+        "KoboPoint webhook invalid signature: headerPresent=%s providedLen=%s " +
+          "providedPrefix=%s sha256HexPrefix=%s bodyLen=%s",
+        Boolean(provided),
+        provided.length,
+        provided.slice(0, 12),
+        createHmac("sha256", KOBOPOINT_SECRET).update(raw).digest("hex").slice(0, 12),
+        raw.length,
+      );
       return res.status(401).json({ error: "Invalid signature" });
     }
 
-    const payload = JSON.parse(raw.toString("utf8"));
-    const { event, data } = payload;
-    if (event !== "payment.success" || data?.status !== "success") {
+    let payload;
+    try {
+      payload = JSON.parse(raw.toString("utf8"));
+    } catch {
+      console.error("KoboPoint webhook: unparseable JSON body");
+      return res.status(200).json({ received: true });
+    }
+    // Real provider payloads nest the transaction under `data` with
+    // snake_case fields (see the helpers above); accept flat payloads too.
+    const d = payload?.data ?? payload;
+    if (!isKoboSuccess(d, payload?.status)) {
       return res.status(200).json({ received: true });
     }
 
-    // Dedupe: ignore webhooks we have already processed for this KoboPoint event.
-    const koboReference = data.reference || data.transaction_id;
-    if (!koboReference) return res.status(200).json({ received: true });
-    const already = await getDb()
-      .collection("transactions")
-      .findOne({ "kobopoint.koboReference": koboReference });
-    if (already) return res.status(200).json({ received: true });
-
-    // Match the order by account number + amount (KoboPoint does not echo our
-    // externalReference in the webhook payload).
-    const accountNumber = data.customer?.account_number;
-    if (!accountNumber) return res.status(200).json({ received: true });
-
-    const transaction = await getDb()
-      .collection("transactions")
-      .findOne({
-        gateway: "kobopoint",
-        "kobopoint.accountNumber": accountNumber,
-        status: "pending",
-      });
-    if (!transaction) return res.status(200).json({ received: true });
-
-    // Compare in cents so float representation (1500 vs 1500.00) cannot
-    // cause a spurious mismatch on an otherwise exact payment.
-    const toCents = (v) => Math.round(Number(v) * 100);
-    if (
-      !Number.isFinite(Number(data.amount)) ||
-      toCents(data.amount) !== toCents(transaction.amount)
-    ) {
-      console.error("KoboPoint amount mismatch:", data.amount, transaction.amount);
+    const transaction = await findPendingKoboTransaction(d);
+    if (!transaction) {
+      console.error(
+        "KoboPoint webhook: no pending transaction matched. keys=%s " +
+          "virtualAccountId=%s accountName=%s amount=%s",
+        Object.keys(d || {}).join(","),
+        koboVirtualAccountId(d),
+        koboAccountName(d),
+        koboAmount(d),
+      );
       return res.status(200).json({ received: true });
     }
 
-    await recordTransaction({
-      invoice: {
-        _id: transaction.invoiceId,
-        total: transaction.amount,
-        currency: transaction.currency,
-        number: transaction.invoiceNumber,
-        userId: transaction.userId,
-      },
-      gateway: "kobopoint",
-      gatewayData: {
-        reservedAccountId: transaction.kobopoint?.reservedAccountId,
-        accountNumber: transaction.kobopoint?.accountNumber,
-        accountName: transaction.kobopoint?.accountName,
-        bankName: transaction.kobopoint?.bankName,
-        bankCode: transaction.kobopoint?.bankCode,
-        koboReference,
-        transactionId: data.transaction_id,
-        amount: data.amount,
-        fee: data.fee,
-        netAmount: data.net_amount,
-        reference: data.reference,
-        senderName: data.customer?.sender_name,
-        senderAccount: data.customer?.sender_account,
-        senderBank: data.customer?.sender_bank,
-        narration: data.narration,
-      },
-      status: "success",
-      reference: transaction.reference,
-    });
-
-    if (transaction.invoiceId) {
-      const invoiceDoc = await getDb()
-        .collection("invoices")
-        .findOne({ _id: transaction.invoiceId });
-      // Skip if already paid via another gateway/attempt — the payment is
-      // still recorded above, but marking paid again would spawn a second
-      // follow-up invoice. markInvoicePaid also guards atomically.
-      if (invoiceDoc && invoiceDoc.status !== "paid") {
-        await markInvoicePaid(invoiceDoc, transaction.reference, "kobopoint");
-      }
-    }
-
+    await settleKoboTransaction(transaction, d);
     res.status(200).json({ received: true });
   } catch (err) {
     console.error("payments/kobopoint/webhook error:", err);
