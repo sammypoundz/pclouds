@@ -71,11 +71,15 @@ function getKoboPointNgnCharge(invoice, billingPlan) {
 
 // ---------------------------------------------------------------------------
 // POST /api/payments/kobopoint/initialize
-// Body: { invoiceId, billingPlan? }
+// Body: { invoiceId, billingPlan?, phoneNumber? }
 // ---------------------------------------------------------------------------
 router.post("/payments/kobopoint/initialize", authenticateUser, async (req, res) => {
   try {
-    const { invoiceId, billingPlan: requestedBillingPlan } = req.body || {};
+    const {
+      invoiceId,
+      billingPlan: requestedBillingPlan,
+      phoneNumber,
+    } = req.body || {};
     if (requestedBillingPlan !== undefined && !PLAN_NAMES.has(requestedBillingPlan)) {
       return res.status(400).json({
         error: `Invalid billingPlan. Use one of: ${Object.keys(BILLING_PLANS).join(", ")}`,
@@ -161,9 +165,19 @@ router.post("/payments/kobopoint/initialize", authenticateUser, async (req, res)
 
     const customerName =
       req.user.name || req.user.email?.split("@")[0] || "Customer";
-    // Users have no phone on file in this app — only send phoneNumber when
-    // we actually have one instead of an empty string.
-    const customerPhone = req.user.phoneNumber || req.user.phone || "";
+    // KoboPoint requires phoneNumber when creating a customer inline, but
+    // users in this app have no phone on file — the checkout page collects
+    // it and sends it here; a previously saved number is used as fallback.
+    const requestedPhone =
+      typeof phoneNumber === "string" ? phoneNumber.trim() : "";
+    const customerPhone =
+      requestedPhone || req.user.phoneNumber || req.user.phone || "";
+    const phoneDigits = customerPhone.replace(/\D/g, "");
+    if (!customerPhone || phoneDigits.length < 7 || phoneDigits.length > 15) {
+      return res.status(400).json({
+        error: "A valid phone number is required to pay with KoboPoint bank transfer.",
+      });
+    }
 
     let data;
     try {
@@ -173,7 +187,7 @@ router.post("/payments/kobopoint/initialize", authenticateUser, async (req, res)
         body: JSON.stringify({
           name: customerName,
           email: req.user.email,
-          ...(customerPhone ? { phoneNumber: customerPhone } : {}),
+          phoneNumber: customerPhone,
           bankCode: [DEFAULT_BANK_CODE],
           businessId: KOBOPOINT_BUSINESS_ID,
           accountType: "dynamic",
@@ -224,6 +238,14 @@ router.post("/payments/kobopoint/initialize", authenticateUser, async (req, res)
       status: "pending",
       reference,
     });
+    // Save the phone for next time so repeat checkouts are prefilled and
+    // do not need to ask again.
+    await getDb()
+      .collection("users")
+      .updateOne(
+        { _id: req.user._id },
+        { $set: { phoneNumber: customerPhone, updatedAt: new Date() } },
+      );
 
     res.json({
       reference,
