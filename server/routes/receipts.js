@@ -14,9 +14,7 @@ import {
   escapePdfText,
   drawText,
   drawRect,
-  wrapText,
   textWidth,
-  charWidth,
   A4,
   formatMoney,
   formatDate,
@@ -32,13 +30,17 @@ const FRONTEND_URL =
     .trim()
     .replace(/\/+$/, "");
 
-const INK = "0.13 0.13 0.13";
-const GREY_FILL = "0.933 0.933 0.933";
-const BORDER_GREY = "0.78 0.78 0.78";
-const M = 42;
+const INK = "0.13 0.13 0.13"; // #222222 charcoal
+const NAVY = "0.10 0.35 0.65"; // brand blue accent
+const GREY_FILL = "0.966 0.966 0.966"; // subtle light grey
+const GREY_TEXT = "0.45 0.45 0.45"; // secondary text
+const BORDER_GREY = "0.86 0.86 0.86"; // subtle divider
+const GREEN = "0.13 0.55 0.21"; // PAID status green
+const M = 48; // page margin
+const BLUE_TINT = "0.93 0.96 1.00"; // very light blue tint for amount section
 
 const PAYMENT_METHOD_LABELS = {
-  paystack: "Paystack (card/bank transfer)",
+  paystack: "Paystack (card / bank transfer)",
   kobopoint: "KoboPoint bank transfer (PalmPay)",
 };
 
@@ -47,6 +49,10 @@ function nextReceiptNumber() {
   const suffix = Date.now().toString(36).toUpperCase();
   return `RCPT-${stamp}-${suffix}`;
 }
+
+// ---------------------------------------------------------------------------
+// Premium receipt PDF generator
+// ---------------------------------------------------------------------------
 
 function buildReceiptPdf(receipt, invoice, transaction, user) {
   const { width, height } = A4;
@@ -62,6 +68,9 @@ function buildReceiptPdf(receipt, invoice, transaction, user) {
     pages.push(ops);
     ops = [];
     y = height - M;
+    // draw header band on subsequent pages too
+    receiptHeaderOps(ops, T, TR, width, left, receipt);
+    y = height - 150; // start content below the repeated header
   };
   const ensure = (needed) => {
     if (y - needed < M + 40) newPage();
@@ -80,101 +89,187 @@ function buildReceiptPdf(receipt, invoice, transaction, user) {
       }),
     );
 
-  // Header band
-  ops.push(
-    drawRect({ x: 0, y: height - 70, w: width, h: 70, fill: "0.10 0.35 0.65" }),
-  );
-  ops.push(
-    drawRect({ x: left, y: height - 54, w: 24, h: 24, fill: "1 1 1" }),
-  );
-  ops.push(
-    drawText({ text: "P", x: left + 7.5, y: height - 47, size: 14, bold: true, color: "0.10 0.35 0.65" }),
-  );
-  ops.push(
-    drawText({ text: "PKLUSTERs", x: left + 32, y: height - 48, size: 20, bold: true, color: "1 1 1" }),
-  );
-  T("PAYMENT RECEIPT", left, 13, true, "1 1 1", height - 66);
-  T("Cloud Hosting  |  Domains  |  SSL Certificates", left, 8.5, false, "0.8 0.8 0.8", height - 56);
+  // ---- Page header (repeated on every page) -------------------------------
+  receiptHeaderOps(ops, T, TR, width, left, receipt);
+  y = height - 160;
 
-  TR(`Receipt #${receipt.receiptNumber}`, right - 10, 11, true, "1 1 1", height - 46);
-  TR(formatDate(receipt.paymentDate), right - 10, 9, false, "0.9 0.9 0.9", height - 60);
+  // ---- PAYMENT RECEIPT title block ----------------------------------------
+  T("PAYMENT RECEIPT", left, 24, true, INK, height - 96);
+  T("Official confirmation of payment.", left, 11, false, GREY_TEXT, height - 110);
+  y = height - 145;
 
-  y = height - 100;
+  // ---- Amount paid section (visual focal point) ---------------------------
+  const amountSectionH = 96;
+  ops.push(
+    drawRect({
+      x: left,
+      y: y - amountSectionH,
+      w: contentW,
+      h: amountSectionH,
+      fill: BLUE_TINT,
+      stroke: BORDER_GREY,
+    }),
+  );
+  T("AMOUNT RECEIVED", left + 16, 10, true, GREY_TEXT, y - 22);
+  T(formatMoney(receipt.amount, receipt.currency), left + 16, 32, true, INK, y - 54);
+  T("Payment status: PAID", left + 16, 10, true, GREEN, y - 80);
+  y -= amountSectionH + 34;
 
-  // Customer info
-  T("Receipt To", left, 11, true);
+  // ---- Customer information (BILL TO) -------------------------------------
+  T("BILL TO", left, 11, true, GREY_TEXT);
   y -= 16;
-  T(user?.name || "Valued Customer", left, 10, true);
-  y -= 13;
-  T(user?.email || "", left, 9);
-  y -= 26;
-
-  // Receipt details band
-  const bandH = 64;
-  ops.push(
-    drawRect({ x: left, y: y - bandH, w: contentW, h: bandH, fill: GREY_FILL, stroke: BORDER_GREY }),
-  );
-  T("Invoice", left + 10, 9.5, true, INK, y - 24);
-  TR(invoice.number || "—", right - 10, 9.5, false, INK, y - 24);
-  T("Transaction reference", left + 10, 9.5, true, INK, y - 38);
-  TR(transaction.reference || "—", right - 10, 9.5, false, INK, y - 38);
-  T("Payment method", left + 10, 9.5, true, INK, y - 52);
-  const methodLabel =
-    PAYMENT_METHOD_LABELS[transaction.gateway] || transaction.gateway || "—";
-  TR(methodLabel, right - 10, 9.5, false, INK, y - 52);
-  T("Payment status", left + 10, 9.5, true, INK, y - 66);
-  TR("Paid", right - 10, 9.5, true, INK, y - 66);
-  y -= bandH + 28;
-
-  // Amount summary
-  const sumW = 240;
-  const sumRow = (label, value, bold, fill, size) => {
-    const rowH = 22;
-    if (fill) {
-      ops.push(drawRect({ x: right - sumW, y: y - rowH, w: sumW, h: rowH, fill }));
-    }
-    T(label, right - sumW + 6, size, bold, INK, y - 11);
-    TR(value, right - 6, size, bold, INK, y - 11);
-    y -= rowH;
-  };
-  sumRow("Amount paid", formatMoney(receipt.amount, receipt.currency), true, GREY_FILL, 11);
-  const balance = Math.max(0, (invoice.total || 0) - (receipt.amount || 0));
-  sumRow("Outstanding balance", formatMoney(balance, invoice.currency || receipt.currency), balance > 0, null, 10);
-
+  T(user?.name || "Valued Customer", left, 12, true, INK);
   y -= 14;
-  ensure(24);
-
-  // Resource description
-  T("Resource / subscription", left, 11, true);
-  y -= 16;
-  const desc = invoice.items?.[0]?.description || "Payment for invoice " + invoice.number;
-  const descLines = wrapText(desc, 9.5, false, contentW - 16);
-  for (const line of descLines) {
-    T(line, left, 9.5);
+  if (user?.email) {
+    T(user.email, left, 9.5, false, GREY_TEXT);
     y -= 12;
   }
+  y -= 16;
 
-  y -= 24;
+  // ---- Payment details (two-column layout) --------------------------------
+  const methodLabel =
+    PAYMENT_METHOD_LABELS[transaction.gateway] || transaction.gateway || "—";
+  const paidDate = formatDate(receipt.paymentDate);
+  const balance = Math.max(0, (invoice.total || 0) - (receipt.amount || 0));
+  const rows = [
+    { label: "Receipt number", value: receipt.receiptNumber },
+    { label: "Invoice number", value: invoice.number || "—" },
+    { label: "Transaction reference", value: transaction.reference || "—" },
+    { label: "Payment method", value: methodLabel },
+    { label: "Payment date", value: paidDate },
+    { label: "Payment status", value: "PAID" },
+  ];
 
-  // Footer
+  const colGap = 30;
+  const colW = (contentW - colGap) / 2;
+  const rowH = 18;
+  const detailsH = rows.length * rowH + 22;
+  ops.push(
+    drawRect({
+      x: left,
+      y: y - detailsH,
+      w: contentW,
+      h: detailsH,
+      fill: GREY_FILL,
+      stroke: BORDER_GREY,
+    }),
+  );
+  let ry = y - 14;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const ryRow = ry - i * rowH - 10;
+    const isBold = row.label === "Payment status" || row.label === "Receipt number";
+    T(row.label, left + 16, 9, true, GREY_TEXT, ryRow);
+    TR(row.value, right - 16, 9, isBold, INK, ryRow);
+  }
+  y -= detailsH + 30;
+
+  // ---- Purchased resource -------------------------------------------------
+  ensure(60);
+  T("PURCHASED RESOURCE", left, 11, true, GREY_TEXT);
+  y -= 16;
+  const resourceName = invoice.items?.[0]?.description || "Payment for invoice " + invoice.number;
+  T(resourceName, left, 11.5, true, INK);
+  y -= 13;
+  const billingCycle = invoice.billingPlan || (invoice.details?.billingCycle) || "—";
+  const periodEnd = invoice.details?.billingPeriodEnd
+    ? formatDate(invoice.details.billingPeriodEnd)
+    : "—";
+  T(`Billing cycle: ${billingCycle}`, left, 9, false, GREY_TEXT);
+  y -= 11;
+  T(`Billing period end: ${periodEnd}`, left, 9, false, GREY_TEXT);
+  y -= 13;
+  if (invoice.clusterId) {
+    T(`Associated cluster: ${invoice.clusterId}`, left, 9, false, GREY_TEXT);
+    y -= 13;
+  }
+  y -= 12;
+
+  // ---- Payment summary ----------------------------------------------------
+  ensure(60);
+  const sumH = 44;
+  ops.push(
+    drawRect({
+      x: left,
+      y: y - sumH,
+      w: contentW,
+      h: sumH,
+      fill: "1 1 1",
+      stroke: BORDER_GREY,
+    }),
+  );
+  T("Amount paid", left + 16, 9, false, GREY_TEXT, y - 16);
+  TR(formatMoney(receipt.amount, receipt.currency), right - 16, 10, true, INK, y - 16);
+  T("Outstanding balance", left + 16, 9, false, GREY_TEXT, y - 30);
+  const balanceColor = balance > 0 ? GREY_TEXT : GREEN;
+  TR(formatMoney(balance, invoice.currency || receipt.currency), right - 16, 10, true, balanceColor, y - 30);
+  y -= sumH + 30;
+
+  // ---- Footer -------------------------------------------------------------
+  ensure(50);
   const generated = formatDate(new Date());
   const pageCount = pages.length + 1;
   for (let i = 0; i < pages.length; i++) {
-    pages[i] = [...pages[i], ...receiptFooterOps(generated, i + 1, pageCount, width)];
+    pages[i] = [...pages[i], ...receiptFooterOps(generated, i + 1, pageCount, width, left, right)];
   }
-  ops.push(...receiptFooterOps(generated, pageCount, pageCount, width));
+  ops.push(...receiptFooterOps(generated, pageCount, pageCount, width, left, right));
   pages.push(ops);
 
   return buildInvoicePdf(pages);
 }
 
-function receiptFooterOps(generated, page, pageCount, width) {
-  const genText = `PDF Generated on ${generated}`;
+function receiptHeaderOps(ops, T, TR, width, left, receipt) {
+  const height = A4.height;
+  // Brand bar
+  ops.push(
+    drawRect({ x: 0, y: height - 70, w: width, h: 70, fill: NAVY }),
+  );
+  // Logo mark
+  ops.push(
+    drawRect({ x: left, y: height - 52, w: 24, h: 24, fill: "1 1 1" }),
+  );
+  ops.push(
+    drawText({ text: "P", x: left + 7.5, y: height - 45, size: 14, bold: true, color: NAVY }),
+  );
+  ops.push(
+    drawText({ text: "PKLUSTERs", x: left + 32, y: height - 46, size: 18, bold: true, color: "1 1 1" }),
+  );
+  ops.push(
+    drawText({ text: "Cloud Hosting  |  Domains  |  SSL Certificates", x: left + 32, y: height - 60, size: 8, color: "0.8 0.8 0.8" }),
+  );
+  // Right side: receipt meta
+  TR(`Receipt #${receipt.receiptNumber}`, width - M - 10, 11, true, "1 1 1", height - 42);
+  TR(formatDate(receipt.paymentDate), width - M - 10, 9, false, "0.9 0.9 0.9", height - 56);
+  // PAID badge
+  const badgeLabel = "PAID";
+  const badgeWidth = textWidth(badgeLabel, 8, true) + 20;
+  const badgeH = 18;
+  const badgeX = width - M - badgeWidth;
+  const badgeY = height - 74;
+  ops.push(
+    drawRect({ x: badgeX, y: badgeY, w: badgeWidth, h: badgeH, fill: GREEN }),
+  );
+  ops.push(
+    drawText({
+      text: badgeLabel,
+      x: badgeX + (badgeWidth - textWidth(badgeLabel, 8, true)) / 2,
+      y: badgeY + 5,
+      size: 8,
+      bold: true,
+      color: "1 1 1",
+    }),
+  );
+}
+
+function receiptFooterOps(generated, page, pageCount, width, left, right) {
+  const genText = `PDF generated on ${generated} — Official payment receipt`;
   const brand = `PKLUSTERs  |  www.pkluster.online  |  Page ${page} of ${pageCount}`;
+  const lineY = 34;
   return [
-    drawRect({ x: 0, y: 0, w: width, h: 28, fill: GREY_FILL }),
-    drawText({ text: genText, x: width / 2 - textWidth(genText, 8.5) / 2, y: 17, size: 8.5, color: INK }),
-    drawText({ text: brand, x: width / 2 - textWidth(brand, 7.5) / 2, y: 7, size: 7.5, color: "0.4 0.4 0.4" }),
+    drawRect({ x: left, y: lineY, w: right - left, h: 0.5, fill: BORDER_GREY }),
+    drawText({ text: genText, x: left, y: lineY - 14, size: 8, color: GREY_TEXT }),
+    drawText({ text: brand, x: right - textWidth(brand, 8), y: lineY - 14, size: 8, color: GREY_TEXT }),
+    drawText({ text: "Thank you for choosing PClouds.", x: left, y: lineY - 28, size: 8.5, color: GREY_TEXT }),
   ];
 }
 
@@ -390,4 +485,5 @@ router.post(
 export {
   router as receiptsRouter,
   createReceiptForPayment,
+  buildReceiptPdf,
 };
