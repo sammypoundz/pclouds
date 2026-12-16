@@ -10,6 +10,12 @@ const router = Router();
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY;
 const PAYSTACK_API = "https://api.paystack.co";
 
+// Paystack is temporarily unavailable — KoboPoint bank transfer is the main
+// payment gateway for now. Flip to true to re-enable new Paystack checkouts.
+// The verify endpoint and webhook stay live either way so payments already
+// in flight can still complete and be recorded.
+const PAYSTACK_AVAILABLE = false;
+
 const PAYMENT_STATUSES = new Set(["pending", "success", "failed", "abandoned"]);
 
 // Billing plans: how many months one payment covers
@@ -205,6 +211,12 @@ async function markInvoicePaid(invoice, reference, paidVia = "paystack") {
 router.post("/payments/initialize", authenticateUser, async (req, res) => {
   let claimedProductOrderId = null;
   try {
+    if (!PAYSTACK_AVAILABLE) {
+      return res.status(503).json({
+        error:
+          "Paystack payments are temporarily unavailable. Please pay with KoboPoint bank transfer instead.",
+      });
+    }
     if (!PAYSTACK_SECRET) {
       return res
         .status(500)
