@@ -65,6 +65,7 @@ export const SERVICE_VALIDATOR = {
         additionalProperties: false,
       },
       details: { bsonType: "object" },
+      nextBillingDate: { bsonType: "date" },
       createdAt: { bsonType: "date" },
       updatedAt: { bsonType: "date" },
     },
@@ -188,4 +189,10 @@ async function ensureIndexes() {
   }
 
   await db.collection("services").createIndex({ userId: 1, type: 1 });
+  await db.collection("services").createIndex({ nextBillingDate: 1, status: 1 });
+  await db.collection("services").createIndex({ userId: 1, nextBillingDate: 1 });
+  await db.collection("invoices").createIndex({ "details.sourceServiceId": 1, status: 1 });
+  await db.collection("receipts").createIndex({ userId: 1, createdAt: -1 });
+  await db.collection("receipts").createIndex({ transactionId: 1 }, { unique: true });
+  await db.collection("receipts").createIndex({ invoiceId: 1 });
 }

@@ -1,9 +1,10 @@
 // server/routes/payments.js — Paystack invoice payments + transaction records
 import { Router } from "express";
 import { ObjectId } from "mongodb";
-import { getDb, getMongoClient } from "../db.js";
+import { getDb } from "../db.js";
 import { authenticateUser } from "./auth.js";
 import { getPaystackNgnCharge, toPaystackKobo } from "../paymentAmounts.js";
+import { createReceiptForPayment } from "./receipts.js";
 
 const router = Router();
 
@@ -26,96 +27,6 @@ const BILLING_PLANS = {
   annual: { label: "Yearly", months: 12 },
 };
 const PLAN_NAMES = new Set(Object.keys(BILLING_PLANS));
-
-// Next due date = last due date (or today) advanced by the plan length
-function nextDueDate(currentDueDate, plan) {
-  const months = BILLING_PLANS[plan].months;
-  const base = currentDueDate && !Number.isNaN(new Date(currentDueDate).getTime())
-    ? new Date(currentDueDate)
-    : new Date();
-  const next = new Date(base);
-  next.setMonth(next.getMonth() + months);
-  return next;
-}
-
-// Create the follow-up invoice for the next billing period
-async function createNextInvoice(invoice, plan) {
-  const db = getDb();
-  const months = BILLING_PLANS[plan].months;
-  const isPeriodTotal = invoice.annualPeriodTotal === true;
-  const perMonth = Math.round((invoice.total / (invoice.billingMonths || 1)) * 100) / 100;
-  const items = (invoice.items || []).map((item) => ({
-    ...item,
-    amount: isPeriodTotal
-      ? item.amount
-      : Math.round((item.amount / (invoice.billingMonths || 1)) * 100) / 100,
-  }));
-  const baseDate = invoice.dueDate || new Date();
-  const invoiceDate = new Date(baseDate);
-  const dueDate = nextDueDate(baseDate, plan);
-
-  const nextInvoice = {
-    userId: invoice.userId,
-    ...(invoice.clusterId ? { clusterId: invoice.clusterId } : {}),
-    ...(invoice.productOrderId ? { productOrderId: invoice.productOrderId } : {}),
-    ...(invoice.nonRecurring ? { nonRecurring: true } : {}),
-    number: `${invoice.number}-R${Date.now().toString(36).toUpperCase()}`,
-    status: "unpaid",
-    currency: invoice.currency,
-    items,
-    subTotal: isPeriodTotal
-      ? invoice.subTotal
-      : Math.round((invoice.subTotal / (invoice.billingMonths || 1)) * 100) / 100,
-    vatRate: invoice.vatRate,
-    vat: isPeriodTotal
-      ? invoice.vat
-      : Math.round((invoice.vat / (invoice.billingMonths || 1)) * 100) / 100,
-    total: isPeriodTotal ? invoice.total : perMonth,
-    equivalentAmount: invoice.equivalentAmount
-      ? isPeriodTotal
-        ? invoice.equivalentAmount
-        : Math.round((invoice.equivalentAmount / (invoice.billingMonths || 1)) * 100) / 100
-      : undefined,
-    equivalentCurrency: invoice.equivalentCurrency,
-    exchangeRate: invoice.exchangeRate,
-    billingPlan: plan,
-    billingMonths: months,
-    ...(isPeriodTotal ? { annualPeriodTotal: true } : {}),
-    invoiceDate,
-    dueDate,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  };
-
-  if (invoice.clusterId) {
-    const session = getMongoClient().startSession();
-    try {
-      await session.withTransaction(async () => {
-        const cluster = await db.collection("clusters").findOne(
-          { _id: invoice.clusterId },
-          { session, projection: { ownerId: 1 } },
-        );
-        if (cluster) {
-          const clusterLock = await db.collection("clusters").updateOne(
-            { _id: invoice.clusterId, ownerId: cluster.ownerId },
-            { $inc: { billingRevision: 1 } },
-            { session },
-          );
-          if (clusterLock.modifiedCount !== 1) {
-            throw new Error("Cluster ownership changed while scheduling recurring billing");
-          }
-          nextInvoice.userId = cluster.ownerId;
-        }
-        await db.collection("invoices").insertOne(nextInvoice, { session });
-      });
-    } finally {
-      await session.endSession();
-    }
-  } else {
-    await db.collection("invoices").insertOne(nextInvoice);
-  }
-  return nextInvoice;
-}
 
 // Helper — record (or update) a transaction document.
 // `gateway` defaults to "paystack"; `gatewayData` is stored under a field named
@@ -199,9 +110,56 @@ async function markInvoicePaid(invoice, reference, paidVia = "paystack") {
   // Recurring billing: create the next invoice for the chosen plan
   const plan = invoice.billingPlan || "monthly";
   if (PLAN_NAMES.has(plan)) {
-    return createNextInvoice(invoice, plan);
+    try {
+      await advanceServiceNextBillingDate(
+        invoice.details.sourceServiceId,
+        invoice.details.billingCycle || invoice.billingPlan || "monthly",
+      );
+    } catch (err) {
+      console.error("Failed to advance service next billing date:", err.message);
+    }
   }
   return null;
+}
+
+// Advance a subscription service's nextBillingDate by its billing cycle.
+async function advanceServiceNextBillingDate(serviceId, billingCycle) {
+  const db = getDb();
+  const service = await db
+    .collection("services")
+    .findOne({ _id: new ObjectId(serviceId) });
+  if (!service) return;
+  const baseDate = service.nextBillingDate
+    ? new Date(service.nextBillingDate)
+    : new Date();
+  const nextDate = advanceDateByCycle(baseDate, billingCycle);
+  await db
+    .collection("services")
+    .updateOne(
+      { _id: new ObjectId(serviceId) },
+      { $set: { nextBillingDate: nextDate, updatedAt: new Date() } },
+    );
+}
+
+function advanceDateByCycle(date, cycle) {
+  const next = new Date(date);
+  switch (cycle) {
+    case "monthly":
+      next.setMonth(next.getMonth() + 1);
+      break;
+    case "quarterly":
+      next.setMonth(next.getMonth() + 3);
+      break;
+    case "biannual":
+      next.setMonth(next.getMonth() + 6);
+      break;
+    case "annual":
+      next.setFullYear(next.getFullYear() + 1);
+      break;
+    default:
+      next.setMonth(next.getMonth() + 1);
+  }
+  return next;
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +375,15 @@ router.get(
         if (invoiceDoc) {
           const nextInvoice = await markInvoicePaid(invoiceDoc, reference);
           if (nextInvoice) nextInvoiceNumber = nextInvoice.number;
+          // Generate and send payment receipt (idempotent per transaction)
+          const updatedTx = await getDb()
+            .collection("transactions")
+            .findOne({ reference });
+          if (updatedTx) {
+            await createReceiptForPayment(invoiceDoc, updatedTx, req.user).catch((err) =>
+              console.error(`Receipt generation failed for ${reference}:`, err.message),
+            );
+          }
         }
       } else if (transaction.invoiceId && status !== "pending") {
         const invoiceDoc = transaction.invoiceNumber
@@ -497,7 +464,23 @@ router.post("/payments/webhook", async (req, res) => {
       const invoiceDoc = await getDb()
         .collection("invoices")
         .findOne({ _id: transaction.invoiceId });
-      if (invoiceDoc) await markInvoicePaid(invoiceDoc, reference);
+      if (invoiceDoc) {
+        await markInvoicePaid(invoiceDoc, reference);
+        // Generate and send payment receipt (idempotent per transaction)
+        const webhookUser = await getDb()
+          .collection("users")
+          .findOne({ _id: transaction.userId });
+        if (webhookUser) {
+          const updatedTx = await getDb()
+            .collection("transactions")
+            .findOne({ reference });
+          if (updatedTx) {
+            await createReceiptForPayment(invoiceDoc, updatedTx, webhookUser).catch((err) =>
+              console.error(`Webhook receipt failed for ${reference}:`, err.message),
+            );
+          }
+        }
+      }
     }
 
     res.status(200).json({ received: true });

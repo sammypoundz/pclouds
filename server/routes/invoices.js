@@ -870,4 +870,17 @@ function footerOps(generated, page, pageCount, width) {
   ];
 }
 
-export { router as invoicesRouter };
+export {
+  router as invoicesRouter,
+  buildInvoicePdf,
+  buildInvoiceDocument,
+  escapePdfText,
+  drawText,
+  drawRect,
+  wrapText,
+  textWidth,
+  charWidth,
+  A4,
+  formatMoney,
+  formatDate,
+};

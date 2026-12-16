@@ -8,6 +8,8 @@ import { servicesRouter } from "./routes/services.js";
 import { invoicesRouter } from "./routes/invoices.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { kobopointRouter } from "./routes/kobopoint.js";
+import { subscriptionRenewalRouter, startRenewalScheduler } from "./routes/subscriptionRenewal.js";
+import { receiptsRouter } from "./routes/receipts.js";
 import { supportRouter } from "./routes/support.js";
 import { clustersRouter } from "./routes/clusters.js";
 import { resourceTransfersRouter } from "./routes/resourceTransfers.js";
@@ -62,6 +64,8 @@ app.use("/api", resourceTransfersRouter);
 app.use("/api", invoicesRouter);
 app.use("/api", paymentsRouter);
 app.use("/api", kobopointRouter);
+app.use("/api", subscriptionRenewalRouter);
+app.use("/api", receiptsRouter);
 app.use("/api", supportRouter);
 app.use("/api", developersRouter);
 
@@ -81,6 +85,8 @@ app.use((err, _req, res, _next) => {
 // Connect to MongoDB, then start listening
 try {
   await connectDb();
+  // Start the subscription renewal scheduler after the database is connected.
+  startRenewalScheduler();
 } catch (err) {
   console.error("MongoDB connection failed:", err.message);
   process.exit(1);

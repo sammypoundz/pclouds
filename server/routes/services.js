@@ -157,6 +157,27 @@ router.post("/services", requireAdminApiKey, async (req, res) => {
     createdAt: now,
     updatedAt: now,
   };
+  // Initialize nextBillingDate for recurring services so the renewal
+  // scheduler can pick them up 14 days before the next due date.
+  if (price && price.billingCycle && price.billingCycle !== "one-time") {
+    const base = new Date(now);
+    switch (price.billingCycle) {
+      case "monthly":
+        base.setMonth(base.getMonth() + 1);
+        break;
+      case "quarterly":
+        base.setMonth(base.getMonth() + 3);
+        break;
+      case "biannual":
+        base.setMonth(base.getMonth() + 6);
+        break;
+      case "annual":
+        base.setFullYear(base.getFullYear() + 1);
+        break;
+    }
+    service.nextBillingDate = base;
+  }
+
   const result = await db.collection("services").insertOne(service);
   res.status(201).json({
     service: { ...service, _id: result.insertedId },
@@ -173,6 +194,7 @@ router.patch("/services/:id", requireAdminApiKey, async (req, res) => {
   const { name, status, price, details } = req.body || {};
 
   const update = {};
+  const db = getDb();
   if (name !== undefined) {
     if (typeof name !== "string" || !name.trim()) {
       return res.status(400).json({ error: "Service name required" });
@@ -195,6 +217,32 @@ router.patch("/services/:id", requireAdminApiKey, async (req, res) => {
         ? { exchangeRateAsOf: new Date(price.exchangeRateAsOf) }
         : {}),
     };
+    // Recalculate nextBillingDate when the billing cycle changes.
+    const current = await db
+      .collection("services")
+      .findOne({ _id: new ObjectId(id) }, { projection: { nextBillingDate: 1, price: 1 } });
+    if (current && current.price?.billingCycle !== price.billingCycle) {
+      const base = new Date();
+      switch (price.billingCycle) {
+        case "monthly":
+          base.setMonth(base.getMonth() + 1);
+          break;
+        case "quarterly":
+          base.setMonth(base.getMonth() + 3);
+          break;
+        case "biannual":
+          base.setMonth(base.getMonth() + 6);
+          break;
+        case "annual":
+          base.setFullYear(base.getFullYear() + 1);
+          break;
+        default:
+          update.nextBillingDate = null;
+      }
+      if (price.billingCycle !== "one-time") {
+        update.nextBillingDate = base;
+      }
+    }
   }
   if (details !== undefined) {
     if (!isRecord(details)) {
@@ -207,7 +255,6 @@ router.patch("/services/:id", requireAdminApiKey, async (req, res) => {
   }
 
   update.updatedAt = new Date();
-  const db = getDb();
   const result = await db
     .collection("services")
     .findOneAndUpdate(

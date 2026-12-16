@@ -16,6 +16,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { getDb } from "../db.js";
 import { authenticateUser } from "./auth.js";
 import { recordTransaction, markInvoicePaid } from "./payments.js";
+import { createReceiptForPayment } from "./receipts.js";
 
 const router = Router();
 
@@ -264,6 +265,24 @@ async function settleKoboTransaction(transaction, d) {
         transaction.reference,
         "kobopoint",
       );
+      // Generate and send payment receipt (idempotent per transaction)
+      try {
+        const koboUser = await getDb()
+          .collection("users")
+          .findOne({ _id: transaction.userId });
+        if (koboUser) {
+          const updatedTx = await getDb()
+            .collection("transactions")
+            .findOne({ reference: transaction.reference });
+          if (updatedTx) {
+            await createReceiptForPayment(invoiceDoc, updatedTx, koboUser).catch((err) =>
+              console.error(`KoboPoint receipt failed for ${transaction.reference}:`, err.message),
+            );
+          }
+        }
+      } catch (err) {
+        console.error(`KoboPoint receipt lookup failed for ${transaction.reference}:`, err.message);
+      }
     }
   }
   return { settled: true, nextInvoice };
